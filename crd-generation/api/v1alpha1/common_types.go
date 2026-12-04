@@ -1,5 +1,9 @@
 package v1alpha1
 
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
 const (
 	// DefaultNamespace is the namespace where AITaskDefinition and AITask objects live.
 	DefaultNamespace = "cattle-ai-agent-system"
@@ -8,16 +12,16 @@ const (
 	LabelTaskDefinition = "ai.cattle.io/task-definition"
 	// LabelTrigger is set on every AITask with the trigger ("scheduled" or "manual").
 	LabelTrigger = "ai.cattle.io/trigger"
-	// LabelTaskCredentials marks Secrets that may be referenced by credentialsRef (value "true").
-	LabelTaskCredentials = "ai.cattle.io/task-credentials"
 	// AnnotationScheduledAt holds the RFC3339 scheduled time of scheduled AITasks.
 	AnnotationScheduledAt = "ai.cattle.io/scheduled-at"
 	// AnnotationRunRequestedAt is set on an AITaskDefinition to request a manual run ("Run now").
 	// Every new value creates one AITask with the manual trigger, also copied to that AITask.
 	AnnotationRunRequestedAt = "ai.cattle.io/run-requested-at"
-	// AnnotationValidationResponse is set on an AITask waiting for human validation to answer it.
-	// JSON: {"response": "yes"} plus optional "validationId", "userId", "answeredAt" and "via".
-	AnnotationValidationResponse = "ai.cattle.io/validation-response"
+	// AnnotationAuthorizeRequestedAt is set on an AITaskDefinition that uses CIBA to (re)start the
+	// authorization request: every new value drops the current grant and asks the approver again.
+	AnnotationAuthorizeRequestedAt = "ai.cattle.io/authorize-requested-at"
+	// LabelTaskGrant marks the Secrets the agent owns with the CIBA grant of an AITaskDefinition.
+	LabelTaskGrant = "ai.cattle.io/task-grant"
 
 	TriggerLabelScheduled = "scheduled"
 	TriggerLabelManual    = "manual"
@@ -78,17 +82,47 @@ const (
 	TaskResultCritical TaskResult = "Critical"
 )
 
-// CredentialsSecretRef identifies the key of a Secret (same namespace) holding a Rancher token.
-type CredentialsSecretRef struct {
-	// Name is the name of the Secret.
+// CIBAIdentity makes a task run as a Rancher user who approved it with CIBA (OpenID Connect
+// Client-Initiated Backchannel Authentication). The approver authorizes the definition once,
+// and every write step that needs human validation is approved again by the same user.
+type CIBAIdentity struct {
+	// Approver is the Rancher user ID (e.g. u-abc123) asked to authorize the task and its
+	// write steps. The task runs as this user, limited to Scopes.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
-	Name string `json:"name"`
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^(u|user)-[a-z0-9]+$`
+	Approver string `json:"approver"`
 
-	// Key inside the Secret. Defaults to "token".
+	// Scopes are backchannel scopes of the agent's OIDCClient. They define the rules of the
+	// tokens the task gets (intersected with the approver's own permissions).
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
+	// +listType=set
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=128
+	// +kubebuilder:validation:items:Pattern=`^[^\s]+$`
+	Scopes []string `json:"scopes"`
+}
+
+// AuthorizationState is the state of the CIBA grant of an AITaskDefinition.
+// +kubebuilder:validation:Enum=Pending;Authorized;Denied;Expired;Failed
+type AuthorizationState string
+
+const (
+	AuthorizationPending    AuthorizationState = "Pending"
+	AuthorizationAuthorized AuthorizationState = "Authorized"
+	AuthorizationDenied     AuthorizationState = "Denied"
+	AuthorizationExpired    AuthorizationState = "Expired"
+	AuthorizationFailed     AuthorizationState = "Failed"
+)
+
+// CIBARequestStatus identifies a pending CIBA request. The request ID is not secret: it is the
+// ID the approver decides on with POST /oidc/ciba/requests/{requestID}.
+type CIBARequestStatus struct {
 	// +optional
-	// +kubebuilder:default="token"
-	// +kubebuilder:validation:MaxLength=253
-	Key string `json:"key,omitempty"`
+	RequestID string `json:"requestID,omitempty"`
+	// +optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }

@@ -41,16 +41,15 @@ def agentic_tasks_enabled() -> bool:
 
 LABEL_TASK_DEFINITION = "ai.cattle.io/task-definition"
 LABEL_TRIGGER = "ai.cattle.io/trigger"
-# Secrets with this label set to "true" may be referenced by an AITaskDefinition's credentialsRef.
-LABEL_TASK_CREDENTIALS = "ai.cattle.io/task-credentials"
 ANNOTATION_SCHEDULED_AT = "ai.cattle.io/scheduled-at"
 # Set on an AITaskDefinition to request a manual run ("Run now"). Every new value creates one AITask.
 ANNOTATION_RUN_REQUESTED_AT = "ai.cattle.io/run-requested-at"
 TRIGGER_SCHEDULED = "scheduled"
 TRIGGER_MANUAL = "manual"
-# Set on an AITask to answer its pending human validation. JSON with "response" (e.g. "yes") and
-# optionally "validationId", "userId", "answeredAt" and "via".
-ANNOTATION_VALIDATION_RESPONSE = "ai.cattle.io/validation-response"
-# "via" of answers given in the follow-up chat. The websocket resumes those runs itself,
-# so the controller ignores them.
-VALIDATION_VIA_CHAT = "chat"
+# Set on an AITaskDefinition with spec.ciba to (re)start its CIBA authorization. Every new value
+# drops the current grant and asks the approver again.
+ANNOTATION_AUTHORIZE_REQUESTED_AT = "ai.cattle.io/authorize-requested-at"
+# Secrets owned by the agent with the CIBA grant of an AITaskDefinition.
+LABEL_TASK_GRANT = "ai.cattle.io/task-grant"
+# "via" of validation answers given with CIBA (the approver decided in Rancher or the chat).
+VALIDATION_VIA_CIBA = "ciba"

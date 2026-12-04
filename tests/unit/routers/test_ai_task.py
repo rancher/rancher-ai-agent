@@ -17,10 +17,13 @@ from app.services.rbac import (
 )
 
 
+CIBA = {"approver": "u-abc", "scopes": ["read"]}
+
+
 def _task(name, created, uid=None, phase=None, definition="daily"):
     return {
         "metadata": {"name": name, "uid": uid or f"uid-{name}", "creationTimestamp": created},
-        "spec": {"taskDefinitionRef": definition, "prompt": "check", "agents": ["rancher"]},
+        "spec": {"taskDefinitionRef": definition, "prompt": "check", "agents": ["rancher"], "ciba": CIBA},
         "status": {"phase": phase} if phase else {},
     }
 
@@ -28,7 +31,7 @@ def _task(name, created, uid=None, phase=None, definition="daily"):
 def _definition(name, display_name, schedule="@daily", status_=None, **spec):
     return {
         "metadata": {"name": name, "creationTimestamp": "2026-01-01T00:00:00Z"},
-        "spec": {"displayName": display_name, "prompt": "check", "schedule": schedule, **spec},
+        "spec": {"displayName": display_name, "prompt": "check", "schedule": schedule, "ciba": CIBA, **spec},
         "status": status_ or {},
     }
 
@@ -296,7 +299,9 @@ async def test_get_rbac_failure_fails_closed(mock_request, get_resource):
 
 @pytest.fixture
 def run_mocks(get_resource):
+    get_resource.return_value = {"metadata": {"name": "daily"}, "spec": {"ciba": CIBA}}
     with patch.object(ai_task_router, "has_active_task", AsyncMock(return_value=False)) as active, \
+         patch.object(ai_task_router, "not_authorized_reason", AsyncMock(return_value=None)), \
          patch.object(ai_task_router, "patch_resource", AsyncMock(return_value={})) as patch_, \
          patch.object(ai_task_router, "_k8s_api", MagicMock()):
         yield get_resource, active, patch_
@@ -376,3 +381,103 @@ def test_summary_includes_trigger():
     task = _task("t1", "2026-01-01T00:00:00Z")
     task["metadata"]["labels"] = {"ai.cattle.io/trigger": "manual"}
     assert ai_task_router._summary(task)["trigger"] == "manual"
+
+
+# --- CIBA -----------------------------------------------------------------------
+
+CIBA = {"approver": "u-abc", "scopes": ["read"]}
+
+
+@pytest.mark.asyncio
+async def test_run_now_not_authorized(mock_request, run_mocks):
+    get_resource, active, patch_ = run_mocks
+    get_resource.return_value = _definition("daily", "Daily", ciba=CIBA)
+    with patch.object(ai_task_router, "not_authorized_reason", AsyncMock(return_value="The task is not authorized (Denied)")):
+        with pytest.raises(HTTPException) as e:
+            await ai_task_router.run_ai_task_definition(mock_request, "daily")
+    assert e.value.status_code == status.HTTP_409_CONFLICT
+    assert "Denied" in e.value.detail
+    assert not patch_.called
+
+
+@pytest.mark.asyncio
+async def test_authorize_patches_annotation_as_user(mock_request, get_resource):
+    get_resource.return_value = _definition("daily", "Daily", ciba=CIBA)
+    with patch.object(ai_task_router, "patch_resource", AsyncMock(return_value={})) as patch_:
+        resp = await ai_task_router.authorize_ai_task_definition(mock_request, "daily")
+    assert resp.status_code == status.HTTP_202_ACCEPTED
+    token, steve_type, _, name, body = patch_.call_args.args
+    assert (token, steve_type, name) == ("token", AITASK_DEFINITION_STEVE_TYPE, "daily")
+    assert body["metadata"]["annotations"]["ai.cattle.io/authorize-requested-at"] == json.loads(resp.body)["requestedAt"]
+
+
+@pytest.mark.asyncio
+async def test_authorize_requires_ciba(mock_request, get_resource):
+    get_resource.return_value = _definition("daily", "Daily", ciba=None)
+    with pytest.raises(HTTPException) as e:
+        await ai_task_router.authorize_ai_task_definition(mock_request, "daily")
+    assert e.value.status_code == status.HTTP_400_BAD_REQUEST
+
+
+@pytest.mark.asyncio
+async def test_authorization_decision_relayed_with_user_token(mock_request, get_resource):
+    get_resource.return_value = _definition(
+        "daily", "Daily", ciba=CIBA, status_={"authorization": {"state": "Pending", "requestID": "ciba-1"}},
+    )
+    with patch.object(ai_task_router.ciba, "decide", AsyncMock()) as decide:
+        resp = await ai_task_router.decide_ai_task_definition_authorization(
+            mock_request, ai_task_router.Decision(decision="approve"), "daily",
+        )
+    assert resp.status_code == status.HTTP_204_NO_CONTENT
+    decide.assert_awaited_once_with("token", "ciba-1", True)
+
+
+@pytest.mark.asyncio
+async def test_authorization_decision_not_approver(mock_request, get_resource):
+    get_resource.return_value = _definition(
+        "daily", "Daily", ciba=CIBA, status_={"authorization": {"state": "Pending", "requestID": "ciba-1"}},
+    )
+    with patch.object(ai_task_router.ciba, "decide", AsyncMock(side_effect=ai_task_router.ciba.CibaNotFound("x"))):
+        with pytest.raises(HTTPException) as e:
+            await ai_task_router.decide_ai_task_definition_authorization(
+                mock_request, ai_task_router.Decision(decision="deny"), "daily",
+            )
+    assert e.value.status_code == status.HTTP_404_NOT_FOUND
+    assert "u-abc" in e.value.detail
+
+
+@pytest.mark.asyncio
+async def test_authorization_decision_nothing_pending(mock_request, get_resource):
+    get_resource.return_value = _definition("daily", "Daily", ciba=CIBA, status_={"authorization": {"state": "Authorized"}})
+    with pytest.raises(HTTPException) as e:
+        await ai_task_router.decide_ai_task_definition_authorization(
+            mock_request, ai_task_router.Decision(decision="approve"), "daily",
+        )
+    assert e.value.status_code == status.HTTP_409_CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_task_approval_relayed(mock_request, get_resource, store):
+    task = _task("t1", "2026-01-01T00:00:00Z", uid="uid-1", phase="Running")
+    task["status"]["pendingValidation"] = True
+    get_resource.return_value = task
+    pending = {"id": "v1", "message": "m", "ciba": {"requestId": "ciba-7", "approver": "u-abc"}}
+    await store.aput(("aitasks",), "uid-1", {"pendingValidation": pending})
+
+    with patch.object(ai_task_router.aitask_approval, "decide", AsyncMock()) as decide:
+        resp = await ai_task_router.decide_ai_task_approval(mock_request, ai_task_router.Decision(decision="approve"), "t1")
+
+    assert resp.status_code == status.HTTP_204_NO_CONTENT
+    decide.assert_awaited_once_with("token", pending, True)
+
+
+@pytest.mark.asyncio
+async def test_task_approval_requires_ciba_pending(mock_request, get_resource, store):
+    task = _task("t1", "2026-01-01T00:00:00Z", uid="uid-1", phase="Running")
+    task["status"]["pendingValidation"] = True
+    get_resource.return_value = task
+    await store.aput(("aitasks",), "uid-1", {"pendingValidation": {"id": "v1", "message": "m"}})
+
+    with pytest.raises(HTTPException) as e:
+        await ai_task_router.decide_ai_task_approval(mock_request, ai_task_router.Decision(decision="approve"), "t1")
+    assert e.value.status_code == status.HTTP_409_CONFLICT

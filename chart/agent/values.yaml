@@ -83,6 +83,13 @@ plan:
   enabled: false
 agenticTask:
   enabled: false
+  # CIBA: AITaskDefinitions with spec.ciba run as a Rancher user who approves them with
+  # CIBA (Rancher features oidc-provider and ciba-authorization). See docs/aitask-ciba.md.
+  ciba:
+    enabled: false
+    # Secret in the release namespace with the keys client-id and client-secret of the
+    # agent's OIDCClient (status.clientID and cattle-oidc-client-secrets/<clientID>).
+    clientSecretName: liz-ciba-client
 planApproval:
   enabled: false
 log:

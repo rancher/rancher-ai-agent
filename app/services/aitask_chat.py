@@ -12,7 +12,8 @@ added as the first two messages of the conversation (task prompt and task
 output) on the user's first turn. From then on it is a normal chat thread.
 
 A task waiting for human validation can be opened too: the chat shows the
-confirmation prompt, and the user's answer resumes the task run (see
+confirmation prompt. The answer is relayed to Rancher as the user's CIBA decision
+(only the approver can decide) and the task run is resumed in the chat (see
 ``routers/websocket.py``). The answers are part of the seed of the
 conversation once the task has finished.
 """
@@ -26,9 +27,8 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.store.base import BaseStore
 
-from ..constants import AITASK_SEED_KWARG, AITASK_STORE_NAMESPACE, ANNOTATION_VALIDATION_RESPONSE
-from .aitask_runner import build_validation_answer
-from .rbac import AITASK_STEVE_TYPE, accessible_resource, patch_resource
+from ..constants import AITASK_SEED_KWARG, AITASK_STORE_NAMESPACE
+from .rbac import AITASK_STEVE_TYPE, accessible_resource
 
 NAMESPACE = "cattle-ai-agent-system"
 
@@ -188,17 +188,3 @@ async def resolve_aitask_chat(token: str, store: BaseStore, name: str) -> AITask
     if pending:
         return AITaskChat(name=name, uid=uid, task=task, record=record, pending=pending)
     raise TaskNotFinished(f"AITask {name} has not finished yet (phase {phase or 'Pending'})")
-
-
-async def submit_validation(token: str, name: str, validation_id: str, response: str, user_id: str | None) -> dict:
-    """
-    Record the answer to the pending validation of AITask *name* on the AITask
-    (the validation-response annotation), as the holder of *token*. Rancher checks
-    that the user may ``patch`` the AITask, so only those users can approve.
-
-    Returns the answer. Raises AccessDenied / NotFound / RBACError.
-    """
-    answer = build_validation_answer(validation_id, response, user_id)
-    body = {"metadata": {"annotations": {ANNOTATION_VALIDATION_RESPONSE: json.dumps(answer)}}}
-    await patch_resource(token, AITASK_STEVE_TYPE, NAMESPACE, name, body)
-    return answer

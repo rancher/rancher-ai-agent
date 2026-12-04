@@ -1358,7 +1358,8 @@ def _seed():
 def _aitask():
     return {
         "metadata": {"name": "daily-1", "uid": "task-uid", "namespace": "cattle-ai-agent-system"},
-        "spec": {"taskDefinitionRef": "daily", "prompt": "check the clusters", "agents": ["rancher"]},
+        "spec": {"taskDefinitionRef": "daily", "prompt": "check the clusters", "agents": ["rancher"],
+                 "ciba": {"approver": "u-abc", "scopes": ["read"]}},
         "status": {"phase": "Running", "pendingValidation": True, "startTime": "t0"},
     }
 
@@ -1505,10 +1506,11 @@ async def test_aitask_chat_requires_user(aitask_chat_deps):
     aitask_chat_deps["resolve"].assert_not_called()
 
 
-# --- AITask human validation in the follow-up chat ---
+# --- AITask human validation (CIBA approval) in the follow-up chat ---
 
 _CONFIRMATION = '<confirmation-response>{"type": "update"}</confirmation-response>'
-_PENDING = {"id": "v1", "message": _CONFIRMATION, "requestedAt": "t0"}
+_PENDING = {"id": "v1", "message": _CONFIRMATION, "requestedAt": "t0",
+            "ciba": {"requestId": "ciba-7", "expiresAt": "t9", "approver": "u-abc"}}
 
 
 def _pending_chat():
@@ -1517,48 +1519,44 @@ def _pending_chat():
 
 @pytest.fixture
 def validation_deps(aitask_chat_deps):
-    aitask_runner._claimed_validations.clear()
     aitask_chat_deps["resolve"].return_value = _pending_chat()
     aitask_chat_deps["call_agent"].return_value = None
 
-    async def finished(store, llm, namespace, name, uid, agents, record, answer, stream):
-        await stream(MagicMock(), Command(resume=answer["response"]), {})
-        return {**record, "phase": "Succeeded", "output": "scaled", "pendingValidation": None,
-                "validations": [{"message": _CONFIRMATION, "response": answer["response"]}]}
+    async def resumed(user_token, pending, approve, store, llm, stream):
+        response = "yes" if approve else "no"
+        await stream(MagicMock(), Command(resume=response), {})
+        return {"phase": "Succeeded", "output": "scaled", "pendingValidation": None,
+                "validations": [{"message": _CONFIRMATION, "response": response}]}
 
-    with patch("app.routers.websocket.submit_validation", new_callable=AsyncMock) as submit, \
-         patch("app.routers.websocket.continue_task", new_callable=AsyncMock) as cont, \
+    with patch("app.routers.websocket.aitask_approval.answer_from_chat", new_callable=AsyncMock) as answer, \
          patch("app.routers.websocket.load_record", new_callable=AsyncMock) as load, \
          patch("app.routers.websocket._stream_agent_events", new_callable=AsyncMock) as stream_events:
-        submit.side_effect = lambda token, name, vid, response, user_id: aitask_runner.build_validation_answer(vid, response, user_id)
-        cont.side_effect = finished
+        answer.side_effect = resumed
         load.return_value = {"pendingValidation": dict(_PENDING)}
-        yield {**aitask_chat_deps, "submit": submit, "continue": cont, "load": load, "stream_events": stream_events}
-    aitask_runner._claimed_validations.clear()
+        yield {**aitask_chat_deps, "answer": answer, "load": load, "stream_events": stream_events}
 
 
 @pytest.mark.asyncio
-async def test_pending_validation_prompt_sent_on_connect(validation_deps):
+async def test_pending_validation_prompt_names_the_approver(validation_deps):
     mock_ws = MockWebSocket(messages=[])
 
     await websocket_endpoint(mock_ws, None, MagicMock(), aitask="daily-1")
 
-    assert mock_ws._send_queue[1:4] == ["<message>", _CONFIRMATION, "</message>"]
-    validation_deps["submit"].assert_not_called()
+    assert _CONFIRMATION in mock_ws._send_queue
+    assert any("u-abc" in m and "ciba-7" in m for m in mock_ws._send_queue)
+    validation_deps["answer"].assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_answer_resumes_task_then_chat_continues_with_seed(validation_deps):
+async def test_answer_relayed_with_user_token_then_chat_continues_with_seed(validation_deps):
     mock_ws = MockWebSocket(messages=["yes", "why?"])
 
     await websocket_endpoint(mock_ws, None, MagicMock(), aitask="daily-1")
 
-    submit_args = validation_deps["submit"].call_args.args
-    assert submit_args == ("fake_token", "daily-1", "v1", "yes", "user-123")
-    cont_args = validation_deps["continue"].call_args.args
-    assert cont_args[2:5] == ("cattle-ai-agent-system", "daily-1", "task-uid")
-    assert cont_args[5] == _aitask()["spec"]
-    assert cont_args[7]["via"] == "chat"
+    args = validation_deps["answer"].call_args.args
+    assert args[0] == "fake_token"
+    assert args[1]["ciba"]["requestId"] == "ciba-7"
+    assert args[2] is True
     validation_deps["stream_events"].assert_awaited_once()
 
     # The answer is not sent to the user's own agent; the next message is the first follow-up turn.
@@ -1568,21 +1566,26 @@ async def test_answer_resumes_task_then_chat_continues_with_seed(validation_deps
     assert contents[0] == "check the clusters"
     assert "asked for validation" in contents[1]
     assert contents[2:] == ["yes", "scaled", "why?"]
-    # The confirmation prompt, then the resumed run streamed in its own <message>.
-    assert mock_ws._send_queue[1:6] == ["<message>", _CONFIRMATION, "</message>", "<message>", "</message>"]
 
 
 @pytest.mark.asyncio
-async def test_answer_denied_keeps_task_pending(validation_deps):
-    validation_deps["submit"].side_effect = AccessDenied("no")
+async def test_answer_no_denies(validation_deps):
+    mock_ws = MockWebSocket(messages=["no"])
+    await websocket_endpoint(mock_ws, None, MagicMock(), aitask="daily-1")
+    assert validation_deps["answer"].call_args.args[2] is False
+
+
+@pytest.mark.asyncio
+async def test_answer_from_other_user_keeps_task_pending(validation_deps):
+    from app.services import ciba
+    validation_deps["answer"].side_effect = ciba.CibaNotFound("not yours")
     mock_ws = MockWebSocket(messages=["yes", "yes"])
 
     await websocket_endpoint(mock_ws, None, MagicMock(), aitask="daily-1")
 
-    assert validation_deps["submit"].await_count == 2
-    validation_deps["continue"].assert_not_called()
+    assert validation_deps["answer"].await_count == 2
     validation_deps["call_agent"].assert_not_called()
-    assert any("not allowed to validate" in m for m in mock_ws._send_queue)
+    assert any("Only u-abc can approve" in m for m in mock_ws._send_queue)
 
 
 @pytest.mark.asyncio
@@ -1594,21 +1597,20 @@ async def test_stale_answer_is_rejected_and_chat_refreshed(validation_deps):
 
     await websocket_endpoint(mock_ws, None, MagicMock(), aitask="daily-1")
 
-    validation_deps["submit"].assert_not_called()
-    validation_deps["continue"].assert_not_called()
+    validation_deps["answer"].assert_not_called()
     assert "This validation was already answered." in mock_ws._send_queue
     assert "second" in mock_ws._send_queue
 
 
 @pytest.mark.asyncio
-async def test_answer_claimed_elsewhere_closes_when_task_runs(validation_deps):
-    assert aitask_runner.claim_validation("v1")
+async def test_answer_resumed_elsewhere_closes_when_task_runs(validation_deps):
+    from app.services import aitask_approval
+    validation_deps["answer"].side_effect = aitask_approval.ApprovalNotPending("The step was already approved")
     validation_deps["resolve"].side_effect = [_pending_chat(), TaskNotFinished("running")]
     mock_ws = MockWebSocket(messages=["yes", "why?"])
 
     await websocket_endpoint(mock_ws, None, MagicMock(), aitask="daily-1")
 
-    validation_deps["continue"].assert_not_called()
     validation_deps["call_agent"].assert_not_called()
     assert mock_ws.closed
     assert any("running again" in m for m in mock_ws._send_queue)
@@ -1616,27 +1618,27 @@ async def test_answer_claimed_elsewhere_closes_when_task_runs(validation_deps):
 
 @pytest.mark.asyncio
 async def test_second_validation_keeps_chat_pending(validation_deps):
-    second = {"id": "v2", "message": "second"}
+    second = {"id": "v2", "message": "second", "ciba": {"requestId": "ciba-8", "approver": "u-abc"}}
 
-    async def pending_again(store, llm, namespace, name, uid, agents, record, answer, stream):
-        return {**record, "phase": "Running", "pendingValidation": second}
+    async def pending_again(user_token, pending, approve, store, llm, stream):
+        return {"phase": "Running", "pendingValidation": second}
 
-    validation_deps["continue"].side_effect = pending_again
+    validation_deps["answer"].side_effect = pending_again
     validation_deps["load"].side_effect = [{"pendingValidation": dict(_PENDING)}, {"pendingValidation": second}]
     mock_ws = MockWebSocket(messages=["yes", "no"])
 
     await websocket_endpoint(mock_ws, None, MagicMock(), aitask="daily-1")
 
-    assert [c.args[2] for c in validation_deps["submit"].call_args_list] == ["v1", "v2"]
+    assert [c.args[1]["id"] for c in validation_deps["answer"].call_args_list] == ["v1", "v2"]
     validation_deps["call_agent"].assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_failed_resume_is_reported(validation_deps):
-    async def failed(store, llm, namespace, name, uid, agents, record, answer, stream):
-        return {**record, "phase": "Failed", "error": aitask_runner.LOST_RUN_ERROR, "pendingValidation": None}
+    async def failed(user_token, pending, approve, store, llm, stream):
+        return {"phase": "Failed", "error": aitask_runner.LOST_RUN_ERROR, "pendingValidation": None}
 
-    validation_deps["continue"].side_effect = failed
+    validation_deps["answer"].side_effect = failed
     mock_ws = MockWebSocket(messages=["yes"])
 
     await websocket_endpoint(mock_ws, None, MagicMock(), aitask="daily-1")

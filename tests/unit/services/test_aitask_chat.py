@@ -12,7 +12,6 @@ from app.services.aitask_chat import (
     build_seed_messages,
     resolve_aitask_chat,
     session_token,
-    submit_validation,
 )
 from app.services.rbac import AITASK_STEVE_TYPE, AccessDenied, NotFound
 
@@ -154,27 +153,3 @@ def test_seed_messages_include_validations():
     assert seed[3].content == "scaled it"
     assert all(m.additional_kwargs[AITASK_SEED_KWARG] for m in seed)
     assert len({m.id for m in seed}) == 4
-
-
-@pytest.mark.asyncio
-async def test_submit_validation_patches_annotation_as_user():
-    import json
-    from app.constants import ANNOTATION_VALIDATION_RESPONSE
-    with patch.object(aitask_chat, "patch_resource", AsyncMock()) as patch_resource:
-        answer = await submit_validation("token", "daily-1", "v1", "yes", "u-1")
-
-    args = patch_resource.call_args.args
-    assert args[:4] == ("token", AITASK_STEVE_TYPE, aitask_chat.NAMESPACE, "daily-1")
-    value = json.loads(args[4]["metadata"]["annotations"][ANNOTATION_VALIDATION_RESPONSE])
-    assert value == answer
-    assert value["validationId"] == "v1"
-    assert value["response"] == "yes"
-    assert value["userId"] == "u-1"
-    assert value["via"] == "chat"
-
-
-@pytest.mark.asyncio
-async def test_submit_validation_propagates_access_denied():
-    with patch.object(aitask_chat, "patch_resource", AsyncMock(side_effect=AccessDenied("no"))):
-        with pytest.raises(AccessDenied):
-            await submit_validation("token", "daily-1", "v1", "yes", "u-1")

@@ -119,7 +119,7 @@ async def test_aitasks_list_as_user(_url, _tls):
     assert result == [{"metadata": {"name": "t1"}}]
     args, kwargs = client.get.call_args
     assert args[0] == "https://rancher.test/v1/ai.cattle.io.aitask/ns"
-    assert kwargs["headers"]["Cookie"] == "R_SESS=tok"
+    assert kwargs["headers"]["Authorization"] == "Bearer tok"
     assert kwargs["params"] == {"labelSelector": "ai.cattle.io/task-definition=daily"}
 
 
@@ -241,7 +241,7 @@ async def test_patch_resource_as_user(_url, _tls):
     args, kwargs = client.request.call_args
     assert args == ("PATCH", "https://rancher.test/v1/ai.cattle.io.aitaskdefinition/ns/d1")
     assert kwargs["json"] == body
-    assert kwargs["headers"]["Cookie"] == "R_SESS=tok"
+    assert kwargs["headers"]["Authorization"] == "Bearer tok"
     assert kwargs["headers"]["Content-Type"] == "application/merge-patch+json"
 
 

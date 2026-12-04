@@ -31,6 +31,9 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
       type: string
+    - jsonPath: .status.authorization.state
+      name: Authorization
+      type: string
     - jsonPath: .status.nextRunTime
       name: Next Run
       type: date
@@ -73,24 +76,35 @@ spec:
                 maxItems: 64
                 type: array
                 x-kubernetes-list-type: set
-              credentialsRef:
+              ciba:
                 description: |-
-                  CredentialsRef references the Secret (same namespace) with the Rancher token the task runs
-                  with. The Secret must have the label ai.cattle.io/task-credentials=true. Without it, runs
-                  fail unless the RANCHER_API_TOKEN env var (testing only) is set.
+                  CIBA makes the task run as a Rancher user who authorizes it with CIBA. Every run uses an
+                  agent token of that authorization, and write steps are approved again by the same user.
                 properties:
-                  key:
-                    default: token
-                    description: Key inside the Secret. Defaults to "token".
-                    maxLength: 253
-                    type: string
-                  name:
-                    description: Name is the name of the Secret.
-                    maxLength: 253
+                  approver:
+                    description: |-
+                      Approver is the Rancher user ID (e.g. u-abc123) asked to authorize the task and its
+                      write steps. The task runs as this user, limited to Scopes.
+                    maxLength: 256
                     minLength: 1
+                    pattern: ^(u|user)-[a-z0-9]+$
                     type: string
+                  scopes:
+                    description: |-
+                      Scopes are backchannel scopes of the agent's OIDCClient. They define the rules of the
+                      tokens the task gets (intersected with the approver's own permissions).
+                    items:
+                      maxLength: 128
+                      minLength: 1
+                      pattern: ^[^\s]+$
+                      type: string
+                    maxItems: 32
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
                 required:
-                - name
+                - approver
+                - scopes
                 type: object
               displayName:
                 description: DisplayName is the human readable name of the task.
@@ -123,12 +137,45 @@ spec:
                 minLength: 1
                 type: string
             required:
+            - ciba
             - displayName
             - prompt
             type: object
           status:
             description: AITaskDefinitionStatus defines the observed state of AITaskDefinition.
             properties:
+              authorization:
+                description: Authorization is the CIBA grant of spec.ciba. Owned by
+                  the agent.
+                properties:
+                  approver:
+                    description: Approver and Scopes that were (or are being) authorized.
+                    type: string
+                  authorizedAt:
+                    format: date-time
+                    type: string
+                  expiresAt:
+                    format: date-time
+                    type: string
+                  message:
+                    type: string
+                  requestID:
+                    type: string
+                  scopes:
+                    items:
+                      type: string
+                    type: array
+                  state:
+                    description: AuthorizationState is the state of the CIBA grant
+                      of an AITaskDefinition.
+                    enum:
+                    - Pending
+                    - Authorized
+                    - Denied
+                    - Expired
+                    - Failed
+                    type: string
+                type: object
               conditions:
                 description: 'Conditions: ScheduleValid (scheduler), Ready (aggregate).'
                 items:

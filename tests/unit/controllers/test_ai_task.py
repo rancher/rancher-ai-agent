@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage
 from langgraph.store.memory import InMemoryStore
 
 from app.controllers import ai_task
-from app.services import aitask_runner
+from app.services import aitask_approval, aitask_grant, aitask_runner
 from app.services.agent.loader import AuthenticationType
 
 
@@ -22,11 +22,24 @@ def _patch():
     return p
 
 
+CIBA = {"approver": "u-abc", "scopes": ["read"]}
+SPEC = {"taskDefinitionRef": "daily", "prompt": "check clusters", "agents": [], "ciba": CIBA}
+
+
 @pytest.fixture(autouse=True)
-def task_token():
-    """Task runs get their Rancher token from the task's credentials Secret."""
-    with patch.object(aitask_runner, "resolve_task_token", AsyncMock(return_value="task-token")) as m, \
+def run_token():
+    """Task runs get an agent token of their definition's CIBA grant."""
+    with patch.object(aitask_grant, "run_token", AsyncMock(return_value="agent-token")) as m, \
          patch.object(aitask_runner, "rbac_enabled", return_value=False):
+        yield m
+
+
+@pytest.fixture(autouse=True)
+def step_approval():
+    """Pauses ask the approver with CIBA (the request itself is tested in test_aitask_approval)."""
+    async def requested(store_, llm, namespace, name, uid, spec, record):
+        return record
+    with patch.object(aitask_approval, "request_step_approval", AsyncMock(side_effect=requested)) as m:
         yield m
 
 
@@ -62,7 +75,7 @@ def _graph(output="All good\nRESULT: Healthy", interrupts=()):
 
 async def _run(graph, configs, store, spec=None, status=None):
     patch_obj = _patch()
-    spec = spec or {"taskDefinitionRef": "daily", "prompt": "check clusters", "agents": []}
+    spec = spec or dict(SPEC)
     with patch.object(aitask_runner, "load_agent_configs", return_value=configs), \
          patch.object(aitask_runner, "build_agent_from_configs", AsyncMock(return_value=(graph, [{"name": c.name} for c in configs]))) as build, \
          patch.object(ai_task.LLMManager, "get_instance", return_value=MagicMock()):
@@ -178,7 +191,7 @@ async def test_startup_uses_sqlite_store_and_cleanup_closes_it(tmp_path, monkeyp
     assert ai_task._sqlite_conn is None
 
 
-# --- validation answers with the annotation (kubectl) ---
+# --- resuming a paused run (after the approver decided) ---
 
 async def _pending_store(store, validation_id="v1"):
     record = aitask_runner.new_record("t1", {"taskDefinitionRef": "daily", "prompt": "check clusters"})
@@ -198,103 +211,64 @@ def _resumable_graph(output="Scaled\nRESULT: Healthy", interrupts_after=()):
     return graph
 
 
-async def _answer(graph, store, value, status=None):
+async def _continue(graph, store, record, token=None):
+    answer = aitask_runner.build_validation_answer(record["pendingValidation"]["id"], "yes", "u-abc")
     with patch.object(aitask_runner, "load_agent_configs", return_value=[_cfg()]), \
-         patch.object(aitask_runner, "build_agent_from_configs", AsyncMock(return_value=(graph, [{"name": "rancher"}]))), \
-         patch.object(ai_task.LLMManager, "get_instance", return_value=MagicMock()):
-        await ai_task.answer_validation(
-            new=value, spec={"prompt": "check clusters", "agents": []},
-            status=status if status is not None else {"phase": "Running", "pendingValidation": True},
-            name="t1", namespace="ns", uid="uid-1", logger=MagicMock(),
-        )
+         patch.object(aitask_runner, "build_agent_from_configs", AsyncMock(return_value=(graph, [{"name": "rancher"}]))) as build:
+        await aitask_runner.continue_task(store, MagicMock(), "ns", "t1", "uid-1", dict(SPEC), record, answer, token=token)
     item = await store.aget(ai_task.AITASK_STORE_NAMESPACE, "uid-1")
-    return item.value
-
-
-@pytest.fixture(autouse=True)
-def _reset_claims():
-    aitask_runner._claimed_validations.clear()
-    yield
-    aitask_runner._claimed_validations.clear()
+    return item.value, build
 
 
 @pytest.mark.asyncio
-async def test_kubectl_answer_resumes_task(store, status_patches):
-    await _pending_store(store)
+async def test_resume_with_approval_token(store, status_patches, run_token):
+    record = await _pending_store(store)
     graph = _resumable_graph()
 
-    stored = await _answer(graph, store, '{"response": "yes"}')
+    stored, build = await _continue(graph, store, record, token="approval-token")
 
-    command = graph.ainvoke.call_args.args[0]
-    assert command.resume == "yes"
+    assert graph.ainvoke.call_args.args[0].resume == "yes"
     assert graph.ainvoke.call_args.args[1]["configurable"]["thread_id"] == "aitask-uid-1"
+    assert build.call_args.kwargs["rancher_token"] == "approval-token"
+    run_token.assert_not_called()
     assert stored["phase"] == "Succeeded"
     assert stored["result"] == "Healthy"
-    assert stored["pendingValidation"] is None
-    assert stored["validations"][0]["response"] == "yes"
-    assert stored["validations"][0]["via"] == "kubectl"
-    assert status_patches[0] == {"pendingValidation": False}
+    assert stored["validations"][0]["via"] == "ciba"
+    assert status_patches[0] == {"pendingValidation": False, "approval": None}
     assert status_patches[-1]["phase"] == "Succeeded"
-    assert status_patches[-1]["pendingValidation"] is False
 
 
 @pytest.mark.asyncio
-async def test_kubectl_answer_matching_validation_id(store, status_patches):
-    await _pending_store(store, "v1")
-    stored = await _answer(_resumable_graph(), store, '{"response": "yes", "validationId": "v1"}')
-    assert stored["phase"] == "Succeeded"
+async def test_resume_without_approval_token_uses_grant(store, status_patches, run_token):
+    record = await _pending_store(store)
+
+    _, build = await _continue(_resumable_graph(), store, record)
+
+    run_token.assert_awaited_once_with("ns", "daily", CIBA)
+    assert build.call_args.kwargs["rancher_token"] == "agent-token"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value, status", [
-    ('{"response": "yes", "via": "chat"}', None),
-    ('{"response": "yes", "validationId": "old"}', None),
-    ('not json', None),
-    ('{"answer": "yes"}', None),
-    ('{"response": "yes"}', {"phase": "Succeeded"}),
-])
-async def test_answer_ignored(store, status_patches, value, status):
-    await _pending_store(store)
-    graph = _resumable_graph()
-
-    stored = await _answer(graph, store, value, status)
-
-    graph.ainvoke.assert_not_called()
-    assert stored["pendingValidation"]["id"] == "v1"
-    assert status_patches == []
-
-
-@pytest.mark.asyncio
-async def test_already_claimed_answer_ignored(store, status_patches):
-    await _pending_store(store)
-    assert aitask_runner.claim_validation("v1")
-    graph = _resumable_graph()
-
-    await _answer(graph, store, '{"response": "yes"}')
-
-    graph.ainvoke.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_second_interrupt_keeps_task_pending(store, status_patches):
-    await _pending_store(store)
+async def test_second_interrupt_keeps_task_pending(store, status_patches, step_approval):
+    record = await _pending_store(store)
     graph = _resumable_graph(interrupts_after=[_interrupt(message="second")])
 
-    stored = await _answer(graph, store, '{"response": "yes"}')
+    stored, _ = await _continue(graph, store, record, token="approval-token")
 
+    step_approval.assert_awaited_once()
     assert stored["phase"] == "Running"
     assert stored["pendingValidation"]["message"] == "second"
     assert stored["pendingValidation"]["id"] != "v1"
     assert len(stored["validations"]) == 1
-    assert status_patches[-1] == {"phase": "Running", "pendingValidation": True, "startTime": stored["startTime"]}
+    assert status_patches[-1] == {"phase": "Running", "pendingValidation": True, "approval": None, "startTime": stored["startTime"]}
 
 
 @pytest.mark.asyncio
 async def test_lost_checkpoint_fails_task(store, status_patches):
-    await _pending_store(store)
+    record = await _pending_store(store)
     graph = _graph()  # not waiting on an interrupt
 
-    stored = await _answer(graph, store, '{"response": "yes"}')
+    stored, _ = await _continue(graph, store, record, token="approval-token")
 
     graph.ainvoke.assert_not_called()
     assert stored["phase"] == "Failed"
@@ -302,45 +276,57 @@ async def test_lost_checkpoint_fails_task(store, status_patches):
     assert status_patches[-1]["phase"] == "Failed"
 
 
-# --- credentials ---
+# --- CIBA identity ---------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_run_uses_task_credentials(store, task_token):
-    spec = {"taskDefinitionRef": "daily", "prompt": "check clusters", "agents": [],
-            "credentialsRef": {"name": "liz-task-token"}}
-    status, _, build = await _run(_graph(), [_cfg()], store, spec=spec)
+async def test_run_without_validation_uses_grant_token(store, run_token, step_approval, monkeypatch):
+    monkeypatch.setenv("RANCHER_API_TOKEN", "dev-token")  # never used by task runs
+    status, stored, build = await _run(_graph(), [_cfg()], store)
 
+    run_token.assert_awaited_once_with("ns", "daily", CIBA)
+    assert build.call_args.kwargs["rancher_token"] == "agent-token"
+    step_approval.assert_not_called()
     assert status["phase"] == "Succeeded"
-    task_token.assert_awaited_once_with("ns", {"name": "liz-task-token"})
-    assert build.call_args.kwargs["rancher_token"] == "task-token"
+    assert stored["phase"] == "Succeeded"
 
 
 @pytest.mark.asyncio
-async def test_credentials_error_fails_task(store, task_token):
-    task_token.side_effect = aitask_runner.TaskCredentialsError("Credentials Secret 'x' not found")
+async def test_run_without_ciba_fails(store, run_token):
+    spec = {k: v for k, v in SPEC.items() if k != "ciba"}
     graph = _graph()
 
-    status, stored, build = await _run(graph, [_cfg()], store)
+    status, stored, build = await _run(graph, [_cfg()], store, spec=spec)
 
     assert status["phase"] == "Failed"
-    assert stored["error"] == "Credentials Secret 'x' not found"
+    assert "spec.ciba" in stored["error"]
+    run_token.assert_not_called()
     build.assert_not_called()
     graph.ainvoke.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_resume_uses_task_credentials(store, status_patches, task_token):
-    await _pending_store(store)
-    graph = _resumable_graph()
-    with patch.object(aitask_runner, "load_agent_configs", return_value=[_cfg()]), \
-         patch.object(aitask_runner, "build_agent_from_configs", AsyncMock(return_value=(graph, [{"name": "rancher"}]))) as build, \
-         patch.object(ai_task.LLMManager, "get_instance", return_value=MagicMock()):
-        await ai_task.answer_validation(
-            new='{"response": "yes"}',
-            spec={"prompt": "check clusters", "agents": [], "credentialsRef": {"name": "s", "key": "k"}},
-            status={"phase": "Running", "pendingValidation": True},
-            name="t1", namespace="ns", uid="uid-1", logger=MagicMock(),
-        )
+async def test_run_not_authorized_fails(store, run_token):
+    run_token.side_effect = aitask_grant.GrantError("not authorized")
+    graph = _graph()
 
-    task_token.assert_awaited_once_with("ns", {"name": "s", "key": "k"})
-    assert build.call_args.kwargs["rancher_token"] == "task-token"
+    status, stored, build = await _run(graph, [_cfg()], store)
+
+    assert status["phase"] == "Failed"
+    assert stored["error"] == "not authorized"
+    build.assert_not_called()
+    graph.ainvoke.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pause_requests_step_approval(store, step_approval):
+    async def requested(store_, llm, namespace, name, uid, spec, record):
+        record["pendingValidation"]["ciba"] = {"requestId": "ciba-7", "expiresAt": "t9", "approver": "u-abc"}
+        return record
+    step_approval.side_effect = requested
+
+    status, stored, _ = await _run(_graph(interrupts=[_interrupt()]), [_cfg()], store)
+
+    step_approval.assert_awaited_once()
+    assert status["pendingValidation"] is True
+    assert status["approval"] == {"requestID": "ciba-7", "expiresAt": "t9"}
+    assert stored["pendingValidation"]["ciba"]["requestId"] == "ciba-7"

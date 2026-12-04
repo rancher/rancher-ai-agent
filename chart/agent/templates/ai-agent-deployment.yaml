@@ -215,6 +215,16 @@ spec:
                 optional: true
           - name: AGENTIC_TASK_ENABLED
             value: "{{ .Values.agenticTask.enabled }}"
+          {{- if and .Values.agenticTask.enabled .Values.agenticTask.ciba.enabled }}
+          - name: CIBA_ENABLED
+            value: "true"
+          - name: CIBA_CLIENT_SECRET_NAME
+            value: "{{ .Values.agenticTask.ciba.clientSecretName }}"
+          - name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+          {{- end }}
           - name: RBAC_ENABLED
             value: "{{ .Values.aiAgent.rbac.enabled }}"
           {{- if .Values.proxy.httpProxy }}

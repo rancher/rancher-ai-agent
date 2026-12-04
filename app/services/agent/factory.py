@@ -293,8 +293,8 @@ async def create_mcp_client(
         MCPAdapter: A configured MCP adapter ready to connect to the server and load its tools.
     
     Note:
-        - For Rancher authentication, the token is the RANCHER_API_TOKEN env var (dev/testing),
-          then ``rancher_token``, then the R_SESS cookie
+        - For Rancher authentication, the token is ``rancher_token`` (the CIBA token of an AITask
+          run), then the RANCHER_API_TOKEN env var (dev/testing), then the R_SESS cookie
         - Respects INSECURE_SKIP_TLS environment variable to disable TLS certificate verification
         - For BASIC authentication, encodes credentials in the Authorization header
         - For NONE authentication, creates client with no additional headers
@@ -304,8 +304,8 @@ async def create_mcp_client(
 
     if agent_config.authentication == AuthenticationType.RANCHER:
         token = (
-            os.environ.get("RANCHER_API_TOKEN")
-            or rancher_token
+            rancher_token
+            or os.environ.get("RANCHER_API_TOKEN")
             or (websocket.cookies.get("R_SESS", "") if websocket else "")
         )
         

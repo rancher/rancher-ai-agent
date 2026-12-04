@@ -439,8 +439,9 @@ def _rancher_config():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("env_token, rancher_token, cookie, expected", [
-    (None, "task-token", None, "task-token"),        # AITask run: token from the task Secret
-    ("env-token", "task-token", None, "env-token"),  # RANCHER_API_TOKEN (testing) wins
+    (None, "task-token", None, "task-token"),         # AITask run: CIBA token of the task
+    ("env-token", "task-token", None, "task-token"),  # the task token wins over RANCHER_API_TOKEN
+    ("env-token", None, "cookie-token", "env-token"), # chat: RANCHER_API_TOKEN (testing) wins
     (None, None, "cookie-token", "cookie-token"),    # chat: R_SESS cookie
     (None, "task-token", "cookie-token", "task-token"),
     (None, None, None, ""),

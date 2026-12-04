@@ -64,23 +64,11 @@ def test_claim_validation_only_once():
 def test_status_patch():
     record = _record()
     assert aitask_runner.status_patch(record) == {
-        "phase": "Running", "pendingValidation": False, "startTime": record["startTime"],
+        "phase": "Running", "pendingValidation": False, "approval": None, "startTime": record["startTime"],
     }
     record.update(phase="Succeeded", result="Healthy", completionTime="t1")
     assert aitask_runner.status_patch(record)["result"] == "Healthy"
     assert aitask_runner.status_patch(record)["completionTime"] == "t1"
-
-
-@pytest.mark.parametrize("value, expected", [
-    ('{"response": "yes"}', {"response": "yes"}),
-    ('{"response": "no", "via": "chat"}', {"response": "no", "via": "chat"}),
-    ('{"response": 1}', None),
-    ('[]', None),
-    ('nope', None),
-    (None, None),
-])
-def test_parse_validation_answer(value, expected):
-    assert aitask_runner.parse_validation_answer(value) == expected
 
 
 @pytest.mark.asyncio
@@ -101,7 +89,7 @@ async def test_resume_task_streams_and_records_answer():
     assert record["phase"] == "Succeeded"
     assert record["output"] == "scaled\nRESULT: Healthy"
     assert record["validations"] == [{
-        "message": "m", "response": "yes", "userId": "u-1", "via": "chat",
+        "message": "m", "response": "yes", "userId": "u-1", "via": "ciba",
         "requestedAt": "t0", "answeredAt": answer["answeredAt"],
     }]
 
@@ -131,84 +119,40 @@ async def test_resume_task_error_fails():
 
 # --- credentials ---
 
-import base64
 from unittest.mock import patch
 
-from kubernetes.client.rest import ApiException
-
-from app.constants import LABEL_TASK_CREDENTIALS
+from app.services import aitask_grant
 from app.services.agent.loader import AuthenticationType
 from app.services.rbac import RBACError
 
-
-def _secret(data=None, labels=None):
-    return SimpleNamespace(
-        metadata=SimpleNamespace(labels={LABEL_TASK_CREDENTIALS: "true"} if labels is None else labels),
-        data=data if data is not None else {"token": base64.b64encode(b"token-abc:secret\n").decode()},
-    )
-
-
-@pytest.fixture
-def core_api(monkeypatch):
-    monkeypatch.delenv("RANCHER_API_TOKEN", raising=False)
-    api = MagicMock()
-    with patch.object(aitask_runner, "_load_k8s_config"), \
-         patch.object(aitask_runner.client, "CoreV1Api", return_value=api):
-        yield api
+_CIBA = {"approver": "u-abc", "scopes": ["read"]}
 
 
 @pytest.mark.asyncio
-async def test_token_from_labelled_secret(core_api):
-    core_api.read_namespaced_secret.return_value = _secret()
+async def test_task_token_uses_the_ciba_grant(monkeypatch):
+    monkeypatch.setenv("RANCHER_API_TOKEN", "dev-token")  # never used by task runs
+    with patch.object(aitask_grant, "run_token", AsyncMock(return_value="agent-token")) as run_token:
+        token = await aitask_runner.task_token("ns", {"taskDefinitionRef": "daily", "ciba": _CIBA})
 
-    token = await aitask_runner.resolve_task_token("ns", {"name": "liz-task-token"})
-
-    assert token == "token-abc:secret"
-    core_api.read_namespaced_secret.assert_called_once_with("liz-task-token", "ns")
-
-
-@pytest.mark.asyncio
-async def test_token_custom_key(core_api):
-    core_api.read_namespaced_secret.return_value = _secret(data={"rancher": base64.b64encode(b"t2").decode()})
-    assert await aitask_runner.resolve_task_token("ns", {"name": "s", "key": "rancher"}) == "t2"
+    assert token == "agent-token"
+    run_token.assert_awaited_once_with("ns", "daily", _CIBA)
 
 
 @pytest.mark.asyncio
-async def test_env_token_wins(core_api, monkeypatch):
+@pytest.mark.parametrize("spec", [{}, {"ciba": None}, {"credentialsRef": {"name": "s"}}])
+async def test_task_token_requires_ciba(spec, monkeypatch):
     monkeypatch.setenv("RANCHER_API_TOKEN", "dev-token")
-
-    assert await aitask_runner.resolve_task_token("ns", {"name": "s"}) == "dev-token"
-    assert await aitask_runner.resolve_task_token("ns", None) == "dev-token"
-    core_api.read_namespaced_secret.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ref, secret, error, message", [
-    (None, None, None, "no credentialsRef"),
-    ({}, None, None, "no credentialsRef"),
-    ({"name": "s"}, None, ApiException(status=404), "not found"),
-    ({"name": "s"}, None, ApiException(status=403), "HTTP 403"),
-    ({"name": "s"}, _secret(labels={}), None, "is not labelled"),
-    ({"name": "s"}, _secret(labels={LABEL_TASK_CREDENTIALS: "false"}), None, "is not labelled"),
-    ({"name": "s"}, _secret(data={}), None, "has no 'token' key"),
-    ({"name": "s", "key": "other"}, _secret(), None, "has no 'other' key"),
-    ({"name": "s"}, _secret(data={"token": base64.b64encode(b"  ").decode()}), None, "is empty"),
-])
-async def test_token_errors(core_api, ref, secret, error, message):
-    if error:
-        core_api.read_namespaced_secret.side_effect = error
-    else:
-        core_api.read_namespaced_secret.return_value = secret
-
-    with pytest.raises(aitask_runner.TaskCredentialsError, match=message):
-        await aitask_runner.resolve_task_token("ns", ref)
+    with patch.object(aitask_grant, "run_token", AsyncMock()) as run_token:
+        with pytest.raises(aitask_runner.TaskCredentialsError, match="spec.ciba"):
+            await aitask_runner.task_token("ns", {"taskDefinitionRef": "daily", **spec})
+    run_token.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_task_token_reads_spec_credentials_ref():
-    with patch.object(aitask_runner, "resolve_task_token", AsyncMock(return_value="t")) as resolve:
-        assert await aitask_runner.task_token("ns", {"credentialsRef": {"name": "s"}}) == "t"
-    resolve.assert_awaited_once_with("ns", {"name": "s"})
+async def test_task_token_grant_errors_are_credentials_errors():
+    with patch.object(aitask_grant, "run_token", AsyncMock(side_effect=aitask_grant.GrantError("not authorized"))):
+        with pytest.raises(aitask_runner.TaskCredentialsError, match="not authorized"):
+            await aitask_runner.task_token("ns", {"taskDefinitionRef": "daily", "ciba": _CIBA})
 
 
 def _cfg(name, auth=AuthenticationType.RANCHER):

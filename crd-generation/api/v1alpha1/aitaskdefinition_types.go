@@ -43,11 +43,27 @@ type AITaskDefinitionSpec struct {
 	// +kubebuilder:validation:items:MaxLength=253
 	Agents []string `json:"agents,omitempty"`
 
-	// CredentialsRef references the Secret (same namespace) with the Rancher token the task runs
-	// with. The Secret must have the label ai.cattle.io/task-credentials=true. Without it, runs
-	// fail unless the RANCHER_API_TOKEN env var (testing only) is set.
+	// CIBA makes the task run as a Rancher user who authorizes it with CIBA. Every run uses an
+	// agent token of that authorization, and write steps are approved again by the same user.
+	// +kubebuilder:validation:Required
+	CIBA CIBAIdentity `json:"ciba"`
+}
+
+// AuthorizationStatus is the CIBA grant of an AITaskDefinition.
+type AuthorizationStatus struct {
+	CIBARequestStatus `json:",inline"`
+
 	// +optional
-	CredentialsRef *CredentialsSecretRef `json:"credentialsRef,omitempty"`
+	State AuthorizationState `json:"state,omitempty"`
+	// Approver and Scopes that were (or are being) authorized.
+	// +optional
+	Approver string `json:"approver,omitempty"`
+	// +optional
+	Scopes []string `json:"scopes,omitempty"`
+	// +optional
+	AuthorizedAt *metav1.Time `json:"authorizedAt,omitempty"`
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // AITaskDefinitionStatus defines the observed state of AITaskDefinition.
@@ -65,6 +81,10 @@ type AITaskDefinitionStatus struct {
 	// NextRunTime is the next scheduled time.
 	// +optional
 	NextRunTime *metav1.Time `json:"nextRunTime,omitempty"`
+
+	// Authorization is the CIBA grant of spec.ciba. Owned by the agent.
+	// +optional
+	Authorization *AuthorizationStatus `json:"authorization,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -74,6 +94,7 @@ type AITaskDefinitionStatus struct {
 // +kubebuilder:printcolumn:name="Schedule",type=string,JSONPath=`.spec.schedule`
 // +kubebuilder:printcolumn:name="Suspend",type=boolean,JSONPath=`.spec.suspend`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Authorization",type=string,JSONPath=`.status.authorization.state`
 // +kubebuilder:printcolumn:name="Next Run",type=date,JSONPath=`.status.nextRunTime`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 52",message="AITaskDefinition name must be no more than 52 characters"

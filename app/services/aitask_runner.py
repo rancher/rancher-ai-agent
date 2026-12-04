@@ -14,18 +14,13 @@ The graphs are checkpointed in the process-wide in-memory ``checkpointer``, so a
 paused run can be resumed from either event loop (kopf or FastAPI), but not after
 a restart.
 
-Credentials: a task runs with the Rancher token stored in the Secret referenced by
-``spec.credentialsRef`` (copied from its AITaskDefinition). The Secret must be in
-the task namespace and labelled ``ai.cattle.io/task-credentials=true``. The
-``RANCHER_API_TOKEN`` env var, for testing only, takes precedence.
+Credentials: every task runs with an agent token of its definition's CIBA grant
+(``spec.ciba``, see ``aitask_grant.py``), whether or not it needs human validation. Its write
+steps are approved by the approver with CIBA (``aitask_approval.py``).
 """
 
 import asyncio
-import base64
-import binascii
-import json
 import logging
-import os
 import re
 import threading
 from collections.abc import Awaitable, Callable
@@ -33,12 +28,11 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from kubernetes import client
-from kubernetes.client.rest import ApiException
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.base import BaseStore
 from langgraph.types import Command
 
-from ..constants import AITASK_STORE_NAMESPACE, LABEL_TASK_CREDENTIALS, VALIDATION_VIA_CHAT
+from ..constants import AITASK_STORE_NAMESPACE, VALIDATION_VIA_CIBA
 from .agent.factory import build_agent_from_configs
 from .agent.loader import AgentConfig, AuthenticationType, _load_k8s_config, load_agent_configs
 from .agent.system_prompts import AITASK_RESULT_VALUES
@@ -48,9 +42,6 @@ GROUP = "ai.cattle.io"
 VERSION = "v1alpha1"
 
 LOST_RUN_ERROR = "The run waiting for validation can no longer be resumed (the agent restarted)."
-
-DEFAULT_CREDENTIALS_KEY = "token"
-
 
 class TaskCredentialsError(Exception):
     """The Rancher token of an AITask can't be resolved. The message is shown in the task error."""
@@ -90,60 +81,20 @@ def new_record(name: str, spec: dict) -> dict:
     }
 
 
-async def resolve_task_token(namespace: str, credentials_ref: dict | None) -> str:
+async def task_token(namespace: str, spec: dict) -> str:
     """
-    The Rancher token an AITask runs with.
-
-    ``RANCHER_API_TOKEN`` (testing only) wins. Otherwise the token is read from
-    ``credentials_ref`` (``{name, key}``, key ``token`` by default): a Secret in
-    *namespace* labelled ``ai.cattle.io/task-credentials=true``. Only labelled
-    Secrets are used, so a definition can't point at other Secrets the agent
-    service account can read.
+    The Rancher token of the AITask with *spec*: an agent token of its definition's CIBA grant.
 
     Raises:
-        TaskCredentialsError: If there is no usable token.
+        TaskCredentialsError: If the task has no ``spec.ciba`` or the grant gives no token.
     """
-    env_token = os.environ.get("RANCHER_API_TOKEN")
-    if env_token:
-        return env_token
-
-    name = (credentials_ref or {}).get("name")
-    if not name:
-        raise TaskCredentialsError("The task has no credentialsRef and RANCHER_API_TOKEN is not set")
-    key = (credentials_ref or {}).get("key") or DEFAULT_CREDENTIALS_KEY
-
-    def _read():
-        _load_k8s_config()
-        return client.CoreV1Api().read_namespaced_secret(name, namespace)
-
+    if not spec.get("ciba"):
+        raise TaskCredentialsError("The task has no spec.ciba: AITasks run with a CIBA authorization")
+    from .aitask_grant import GrantError, run_token
     try:
-        secret = await asyncio.to_thread(_read)
-    except ApiException as e:
-        if e.status == 404:
-            raise TaskCredentialsError(f"Credentials Secret '{name}' not found in namespace '{namespace}'")
-        raise TaskCredentialsError(f"Unable to read credentials Secret '{name}' (HTTP {e.status})")
-
-    labels = (secret.metadata.labels if secret.metadata else None) or {}
-    if labels.get(LABEL_TASK_CREDENTIALS) != "true":
-        raise TaskCredentialsError(
-            f"Credentials Secret '{name}' is not labelled {LABEL_TASK_CREDENTIALS}=true"
-        )
-
-    encoded = (secret.data or {}).get(key)
-    if not encoded:
-        raise TaskCredentialsError(f"Credentials Secret '{name}' has no '{key}' key")
-    try:
-        token = base64.b64decode(encoded).decode().strip()
-    except (binascii.Error, UnicodeDecodeError):
-        raise TaskCredentialsError(f"Key '{key}' of credentials Secret '{name}' is not a valid token")
-    if not token:
-        raise TaskCredentialsError(f"Key '{key}' of credentials Secret '{name}' is empty")
-    return token
-
-
-async def task_token(namespace: str, spec: dict) -> str:
-    """The Rancher token of the AITask with *spec* (see ``resolve_task_token``)."""
-    return await resolve_task_token(namespace, spec.get("credentialsRef"))
+        return await run_token(namespace, spec.get("taskDefinitionRef", ""), dict(spec["ciba"]))
+    except GrantError as e:
+        raise TaskCredentialsError(str(e))
 
 
 async def resolve_agent_configs(agent_names: list[str], token: str) -> list[AgentConfig]:
@@ -272,23 +223,7 @@ def claim_validation(validation_id: str) -> bool:
         return True
 
 
-def parse_validation_answer(value: str | None) -> dict | None:
-    """
-    Parse the validation-response annotation value.
-
-    It is JSON with at least ``response``, and optionally ``validationId``,
-    ``userId``, ``answeredAt`` and ``via``. Returns None if it is not valid.
-    """
-    try:
-        answer = json.loads(value or "")
-    except (json.JSONDecodeError, TypeError):
-        return None
-    if not isinstance(answer, dict) or not isinstance(answer.get("response"), str):
-        return None
-    return answer
-
-
-def build_validation_answer(validation_id: str, response: str, user_id: str | None, via: str = VALIDATION_VIA_CHAT) -> dict:
+def build_validation_answer(validation_id: str, response: str, user_id: str | None, via: str = VALIDATION_VIA_CIBA) -> dict:
     return {
         "validationId": validation_id,
         "response": response,
@@ -335,11 +270,28 @@ async def resume_task(graph, config: dict, record: dict, answer: dict, stream: S
         return fail_record(record, str(e))
 
 
+async def after_run(store, llm, namespace: str, name: str, uid: str, spec: dict, record: dict) -> dict:
+    """
+    Called after a run (first run or resume) of AITask *name*. A task waiting for validation
+    asks its approver with CIBA (and fails if the request can't be made).
+    """
+    if record.get("pendingValidation"):
+        from .aitask_approval import request_step_approval
+        return await request_step_approval(store, llm, namespace, name, uid, spec, record)
+    return record
+
+
 def status_patch(record: dict) -> dict:
     """The AITask status matching *record*."""
+    ciba_request = (record.get("pendingValidation") or {}).get("ciba") or {}
     status = {
         "phase": record["phase"],
         "pendingValidation": bool(record.get("pendingValidation")),
+        # None clears it (merge patch) once the validation is answered.
+        "approval": {
+            "requestID": ciba_request.get("requestId"),
+            "expiresAt": ciba_request.get("expiresAt"),
+        } if ciba_request else None,
     }
     if record.get("startTime"):
         status["startTime"] = record["startTime"]
@@ -386,20 +338,25 @@ async def continue_task(
     record: dict,
     answer: dict,
     stream: StreamFn | None = None,
+    token: str | None = None,
 ) -> dict:
     """
     Resume a paused AITask run (AITask *spec*) with a validation *answer* that has
     been claimed (``claim_validation``), then store the record and patch the AITask
-    status. The run continues with the task's credentials.
+    status. The run continues with *token* if given (the agent token of a CIBA
+    approval), otherwise with a token of the definition's CIBA grant.
 
     ``status.pendingValidation`` is cleared first so the run shows as in progress.
-    Errors end the task as failed, so it is never left waiting.
+    Errors end the task as failed, so it is never left waiting. If the run pauses
+    again, the approver is asked again (``aitask_approval``).
     """
     try:
-        await patch_task_status(namespace, name, {"pendingValidation": False})
-        token = await task_token(namespace, spec)
+        await patch_task_status(namespace, name, {"pendingValidation": False, "approval": None})
+        if not token:
+            token = await task_token(namespace, spec)
         graph, config, _ = await build_task_graph(llm, list(spec.get("agents") or []), uid, token)
         record = await resume_task(graph, config, record, answer, stream)
+        record = await after_run(store, llm, namespace, name, uid, spec, record)
     except Exception as e:
         logging.exception(f"Failed to resume AITask {namespace}/{name}")
         record = fail_record(record, str(e))

@@ -21,7 +21,7 @@ AITaskDefinition ──(schedule or "run now")──▶ AITask ──(executor)�
 
 | Concept | What it is |
 | :--- | :--- |
-| **AITaskDefinition** | The template: prompt, schedule (cron, optional), time zone, allowed agents, suspend flag, and the credentials the task runs with. |
+| **AITaskDefinition** | The template: prompt, schedule (cron, optional), time zone, allowed agents, suspend flag, and the CIBA approver the task runs as. |
 | **AITask** | One run of a definition. Has a phase (`Pending`, `Running`, `Succeeded`, `Failed`) and a result (`Healthy`, `Warning`, `Critical`). Deleted together with its definition. |
 | **Report** | The full output of the run, kept in the agent's store (not in the CR, because it can be large). |
 
@@ -35,11 +35,13 @@ AITaskDefinition ──(schedule or "run now")──▶ AITask ──(executor)�
 - **Unattended execution.** The task uses a single agent or the supervisor, without the planner.
   Liz gets a special prompt: never ask questions, prefer read-only actions, write a structured
   report, and end with a `Healthy`/`Warning`/`Critical` verdict.
-- **Task credentials.** Each definition references a Secret with the Rancher token of a dedicated
-  user. The task only sees and does what that user can. See [Task identity](#task-identity-token-secret-vs-ciba).
-- **Human validation.** If a tool needs approval, the run pauses instead of failing. Any user with
-  `patch` on the AITask can approve or reject it from the follow-up chat or with `kubectl`. Only the
-  first answer counts.
+- **Task identity.** Every definition names a CIBA approver (`spec.ciba`, required): the approver
+  (a person, never the agent) approves a CIBA request for the definition once, and every run, with
+  or without write steps, gets a short-lived token derived from that approval. The task only sees and does what that user and the scopes allow. See
+  [docs/aitask-ciba.md](docs/aitask-ciba.md).
+- **Human validation.** If a tool needs approval, the run pauses instead of failing. Only the
+  approver can decide (in the follow-up chat, through the API or in Rancher), and the approved
+  step runs with the token of that approval.
 - **Follow-up conversation.** A user who can read an AITask can open a private chat about its
   result ("why is cluster X critical?"). There is one conversation per run and per user. It runs
   with the user's own agents and permissions, and shows up in the normal chat list.
@@ -50,46 +52,29 @@ AITaskDefinition ──(schedule or "run now")──▶ AITask ──(executor)�
 ### Known limitations
 
 - A run paused for validation, or interrupted by a restart, is lost on restart and the task is
-  marked `Failed`. Approvals don't expire and nobody is notified that a task is waiting.
-- Anyone who can create or edit a definition can reference any task credentials Secret.
+  marked `Failed`. Approvals expire after at most 10 minutes (the task then fails). Nobody is
+  notified beyond Rancher's pending request list.
+- CIBA assumes Rancher returns refresh tokens (its POC doesn't yet). Without them, a definition
+  stays usable only until the token of its approval expires.
+- Agent tokens (CIBA) only work on Kubernetes/Steve resource APIs: MCP tools that call `/v3` fail.
 - No create/update API for definitions (only `kubectl`), no cleanup of old tasks and reports.
 - The task uses the same LLM as the chat.
 
 ## Try it
 
+Tasks run as a Rancher user who approves them with CIBA. Set up the agent's OIDC client and
+create a definition with `spec.ciba` as described in [docs/aitask-ciba.md](docs/aitask-ciba.md),
+then:
+
 ```sh
-# 1. Token of a dedicated Rancher user (e.g. read-only on the clusters), in a labelled Secret
-kubectl create secret generic liz-task-health-token -n cattle-ai-agent-system \
-  --from-literal=token='token-xxxxx:yyyy'
-kubectl label secret liz-task-health-token -n cattle-ai-agent-system ai.cattle.io/task-credentials=true
-
-# 2. Definition
-kubectl apply -f - <<EOF
-apiVersion: ai.cattle.io/v1alpha1
-kind: AITaskDefinition
-metadata:
-  name: daily-health
-  namespace: cattle-ai-agent-system
-spec:
-  displayName: Daily cluster health
-  prompt: Check the health of all downstream clusters and report problems.
-  schedule: "@daily"
-  credentialsRef:
-    name: liz-task-health-token
-EOF
-
-# 3. Run it now and follow it
+# Run it now and follow it
 kubectl annotate aitd daily-health -n cattle-ai-agent-system --overwrite \
   ai.cattle.io/run-requested-at="$(date -u +%FT%TZ)"
 kubectl get ait -n cattle-ai-agent-system -w
-
-# 4. If it waits for validation (VALIDATION=true), answer it
-kubectl annotate ait <task> -n cattle-ai-agent-system --overwrite \
-  ai.cattle.io/validation-response='{"response":"yes"}'
 ```
 
-The report is in `GET /v1/api/aitasks/<task>`. The follow-up chat (and validation from the chat) is
-at `/ui?aitask=<task>` in the test UI.
+The report is in `GET /v1/api/aitasks/<task>`. The follow-up chat (and approving a paused step
+from the chat, as the approver) is at `/ui?aitask=<task>` in the test UI.
 
 ## Gaps against the v1 scope
 
@@ -97,7 +82,7 @@ at `/ui?aitask=<task>` in the test UI.
 | :--- | :--- |
 | Scheduled runs | Done |
 | Run now | Done |
-| One identity per task | Partly: a user token per definition, from a Secret |
+| One identity per task | Done: a CIBA approver per definition |
 | Non-interactive MCP agents only | Partly: `OAUTH2` agents skipped silently |
 | Action level (Report / Propose / Fix) | Partly: write actions pause for approval, no per-definition level |
 | Mode (adaptive or single agent) | Done |
@@ -161,7 +146,10 @@ A task must run with a well-defined identity whose Rancher permissions limit wha
 do. The **agent's service account can't be used**: it is too privileged, it is not a Rancher user,
 and anyone who can create a definition would act with the agent's permissions.
 
-### Option 1: user token in a Secret (implemented)
+### Option 1: user token in a Secret (prototyped, removed)
+
+AITasks no longer support this: every definition must use CIBA (option 2). Kept here for the
+comparison.
 
 An admin creates a dedicated Rancher user with only the roles the task needs, creates an API token
 for it, and stores it in a labelled Secret. The definition references the Secret, and every run
@@ -184,14 +172,17 @@ uses that token.
 - Approvals for write actions are given by anyone with `patch` on the AITask, but the action is
   still executed with the task's token.
 
-### Option 2: CIBA (needs to be implemented in Rancher)
+### Option 2: CIBA (implemented, the only identity, with Rancher's CIBA POC)
 
 CIBA (OpenID Connect Client-Initiated Backchannel Authentication) lets the agent ask a named user
-for a token; the user approves the request on their own device. **Rancher's OIDC provider doesn't
-support CIBA today, so it has to be implemented in Rancher first.** 
+for a token; the user approves the request on their own device. Rancher now has a CIBA POC
+(`rancher/docs/ciba.md`) and the agent implements it: see [docs/aitask-ciba.md](docs/aitask-ciba.md)
+for the setup and the approval steps. The POC returns no refresh token yet; the agent assumes it
+will (see Known limitations).
 
 The preferred way to use it: a user **approves once** when the definition is set up. The agent
-keeps a revocable refresh token (in a Secret it owns) and gets a short-lived token for each run, so
+doesn't approve anything: it only stores the revocable refresh token Rancher returns for the
+user's approval (in a Secret it owns) and gets a short-lived token from it for each run, so
 scheduled runs stay unattended. Write actions ask the approver for a fresh confirmation on their
 device, which also solves the notification problem of human validation.
 
@@ -219,7 +210,7 @@ device, which also solves the notification problem of human validation.
 
 | | Token in a Secret | CIBA |
 | :--- | :--- | :--- |
-| Available | Yes, implemented in the POC | No, needs to be implemented in Rancher |
+| Available | No, removed | Yes, with Rancher's CIBA POC (refresh tokens assumed) |
 | Setup | Admin creates a user, a token and a Secret by hand | A user approves once on their device |
 | Credential stored | Long-lived Rancher token | Revocable refresh token, short-lived tokens per run |
 | Rotation | Manual | Automatic (if the provider rotates refresh tokens) |

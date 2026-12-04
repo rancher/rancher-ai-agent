@@ -35,6 +35,31 @@ subjects:
 - kind: ServiceAccount
   name: agent-sa
   namespace: cattle-ai-agent-system
+{{- if and .Values.agenticTask.enabled .Values.agenticTask.ciba.enabled }}
+---
+# Checks that the CIBA approver of an AITaskDefinition exists (Rancher doesn't tell).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agent-rancher-users-role
+rules:
+- apiGroups: ["management.cattle.io"]
+  resources: ["users"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agent-rancher-users-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agent-rancher-users-role
+subjects:
+- kind: ServiceAccount
+  name: agent-sa
+  namespace: cattle-ai-agent-system
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -58,6 +83,12 @@ rules:
 - apiGroups: [""]
   resources: ["secrets"]
   verbs: ["get", "list", "patch", "update"]
+{{- if and .Values.agenticTask.enabled .Values.agenticTask.ciba.enabled }}
+# CIBA grants of AITaskDefinitions (aitask-grant-<definition>).
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create", "delete"]
+{{- end }}
 - apiGroups: [""]
   resources: ["configmaps"]
   verbs: ["get", "watch"]

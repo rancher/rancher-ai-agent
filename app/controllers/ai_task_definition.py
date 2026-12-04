@@ -17,6 +17,11 @@ Rules:
 Run now: setting the ``ai.cattle.io/run-requested-at`` annotation to a new value creates one
 AITask with the ``manual`` trigger (``<definition>-<hash of the value>``), even if the
 definition is suspended or manual only. It is skipped if an AITask is still active.
+
+CIBA: every definition runs as the approver of ``spec.ciba``. A second daemon asks the approver
+to authorize it (``services/aitask_grant.py``) and mirrors the grant in
+``status.authorization``. Scheduled and manual runs are skipped while it is not Authorized.
+Setting the ``ai.cattle.io/authorize-requested-at`` annotation asks again.
 """
 
 import asyncio
@@ -30,6 +35,7 @@ from kubernetes import client
 from kubernetes.client.rest import ApiException
 
 from ..constants import (
+    ANNOTATION_AUTHORIZE_REQUESTED_AT,
     ANNOTATION_RUN_REQUESTED_AT,
     ANNOTATION_SCHEDULED_AT,
     LABEL_TASK_DEFINITION,
@@ -37,6 +43,7 @@ from ..constants import (
     TRIGGER_MANUAL,
     TRIGGER_SCHEDULED,
 )
+from ..services import aitask_grant, ciba
 from ..services.agent.loader import _load_k8s_config
 
 GROUP = "ai.cattle.io"
@@ -144,9 +151,21 @@ def _task_body(definition_name: str, definition_uid: str, spec: dict, name: str,
             "taskDefinitionRef": definition_name,
             "prompt": spec["prompt"],
             **({"agents": list(spec["agents"])} if spec.get("agents") else {}),
-            **({"credentialsRef": dict(spec["credentialsRef"])} if spec.get("credentialsRef") else {}),
+            "ciba": _ciba_copy(spec.get("ciba") or {}),
         },
     }
+
+
+def _ciba_copy(ciba_spec) -> dict:
+    return {"approver": ciba_spec.get("approver"), "scopes": list(ciba_spec.get("scopes") or [])}
+
+
+async def not_authorized_reason(namespace: str, definition_name: str, spec: dict) -> str | None:
+    """Why a run of the definition can't start now (None if it can)."""
+    if not spec.get("ciba"):
+        return "spec.ciba is required: AITasks run with a CIBA authorization"
+    ok, message = await aitask_grant.authorization_state(namespace, definition_name, dict(spec["ciba"]))
+    return None if ok else message
 
 
 # --- Kubernetes calls -----------------------------------------------------------
@@ -265,6 +284,8 @@ class _Scheduler:
             self.logger.warning(f"AITaskDefinition {self.namespace}/{self.name}: missed run at {format_time(due)}, skipping")
         elif await has_active_task(self.api, self.namespace, self.name):
             self.logger.info(f"AITaskDefinition {self.namespace}/{self.name}: previous AITask still active, skipping run at {format_time(due)}")
+        elif reason := await not_authorized_reason(self.namespace, self.name, spec):
+            self.logger.warning(f"AITaskDefinition {self.namespace}/{self.name}: skipping run at {format_time(due)}: {reason}")
         else:
             await _create_task(self.api, self.namespace, build_task_body(self.name, self.uid, spec, due), self.logger)
         await _patch_status(self.api, self.namespace, self.name, {"lastScheduleTime": format_time(due)})
@@ -295,4 +316,89 @@ async def run_now(new, spec, name, namespace, uid, logger, **kwargs):
     if await has_active_task(api, namespace, name):
         logger.warning(f"AITaskDefinition {namespace}/{name}: Run now ({requested_at}) skipped, previous AITask still active")
         return
+    if reason := await not_authorized_reason(namespace, name, dict(spec)):
+        logger.warning(f"AITaskDefinition {namespace}/{name}: Run now ({requested_at}) skipped: {reason}")
+        return
     await _create_task(api, namespace, build_manual_task_body(name, uid, dict(spec), requested_at), logger)
+
+
+# --- CIBA authorization ------------------------------------------------------------
+
+# Serializes the authorization daemon and re-authorization of a definition (both on the kopf loop).
+_grant_locks: dict[str, asyncio.Lock] = {}
+
+
+def _grant_lock(namespace: str, name: str) -> asyncio.Lock:
+    return _grant_locks.setdefault(f"{namespace}/{name}", asyncio.Lock())
+
+
+class _AuthorizationStatus:
+    """Writes ``status.authorization`` only when it changes."""
+
+    def __init__(self, namespace: str, name: str, current: dict | None):
+        self.namespace = namespace
+        self.name = name
+        self.last = dict(current) if current else None
+
+    async def set(self, authorization: dict | None) -> None:
+        if authorization is None:
+            if self.last is None:
+                return
+            body = None
+        else:
+            if self.last is not None and all(self.last.get(k) == v for k, v in authorization.items()):
+                return
+            body = authorization
+        await aitask_grant.patch_authorization_status(self.namespace, self.name, body)
+        self.last = dict(authorization) if authorization else None
+
+
+async def _authorize_once(namespace: str, name: str, uid: str, spec: dict, auth_status: _AuthorizationStatus) -> float:
+    ciba_spec = spec.get("ciba")
+    if not ciba_spec:
+        await auth_status.set(None)
+        return aitask_grant.IDLE_SECONDS * 4
+    async with _grant_lock(namespace, name):
+        try:
+            sleep_for, grant = await aitask_grant.reconcile(namespace, name, uid, dict(ciba_spec))
+        except ciba.CibaNotConfigured as e:
+            await auth_status.set({
+                **aitask_grant.authorization_status(None),
+                "state": aitask_grant.STATE_FAILED, "message": str(e),
+                "approver": ciba_spec.get("approver"), "scopes": list(ciba_spec.get("scopes") or []),
+            })
+            return MAX_SLEEP_SECONDS
+    await auth_status.set(aitask_grant.authorization_status(grant))
+    return sleep_for
+
+
+@kopf.daemon(GROUP, VERSION, "aitaskdefinitions", cancellation_timeout=10.0)
+async def authorization_daemon(spec, status, name, namespace, uid, stopped, logger, **kwargs):
+    """Ask the approver of a definition with spec.ciba to authorize it, and keep status.authorization."""
+    auth_status = _AuthorizationStatus(namespace, name, (status or {}).get("authorization"))
+    while not stopped:
+        try:
+            sleep_for = await _authorize_once(namespace, name, uid, dict(spec), auth_status)
+        except Exception as e:
+            logger.error(f"AITaskDefinition {namespace}/{name}: authorization failed, retrying: {e}")
+            sleep_for = MAX_SLEEP_SECONDS
+        await stopped.wait(sleep_for)
+
+
+@kopf.on.field(GROUP, VERSION, "aitaskdefinitions", field=("metadata", "annotations", ANNOTATION_AUTHORIZE_REQUESTED_AT))
+async def authorize(new, spec, status, name, namespace, uid, logger, **kwargs):
+    """Drop the grant and ask the approver again when the authorize-requested-at annotation changes."""
+    if not (new or "").strip():
+        return
+    ciba_spec = spec.get("ciba")
+    if not ciba_spec:
+        logger.warning(f"AITaskDefinition {namespace}/{name}: authorization requested but spec.ciba is not set")
+        return
+    async with _grant_lock(namespace, name):
+        try:
+            grant = await aitask_grant.start_authorization(namespace, name, uid, dict(ciba_spec))
+        except ciba.CibaNotConfigured as e:
+            logger.error(f"AITaskDefinition {namespace}/{name}: {e}")
+            return
+    await aitask_grant.patch_authorization_status(namespace, name, aitask_grant.authorization_status(grant))
+    logger.info(f"AITaskDefinition {namespace}/{name}: authorization requested again ({grant.get('state')})")

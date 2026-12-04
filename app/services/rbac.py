@@ -22,6 +22,8 @@ from .auth import _load_rancher_url, _get_tls_verify
 
 # Rancher (Steve) aggregated-API type ids.
 AGENT_STEVE_TYPE = "ai.cattle.io.aiagentconfig"
+# Steve's /v1 route for AIAgentConfigs answers 401 to CIBA agent tokens, the Kubernetes API proxy doesn't.
+AGENT_K8S_PATH = "k8s/clusters/local/apis/ai.cattle.io/v1alpha1/aiagentconfigs"
 AITASK_STEVE_TYPE = "ai.cattle.io.aitask"
 AITASK_DEFINITION_STEVE_TYPE = "ai.cattle.io.aitaskdefinition"
 
@@ -74,8 +76,10 @@ async def _steve_request(
     if not base:
         raise RBACError("Rancher URL is not configured and could not be resolved")
 
-    url = f"{base}/v1/{path}"
-    headers = {"Cookie": f"R_SESS={token}", "Accept": "application/json"}
+    # ``k8s/...`` paths go through Rancher's Kubernetes API proxy instead of Steve.
+    url = f"{base}/{path}" if path.startswith("k8s/") else f"{base}/v1/{path}"
+    # Bearer: Rancher accepts login tokens, API keys and CIBA agent tokens this way.
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
     try:
         async with httpx.AsyncClient(timeout=5.0, verify=_get_tls_verify()) as http_client:
@@ -105,11 +109,12 @@ async def accessible_agent_configs(token: str) -> list[AgentConfig]:
     Raises:
         RBACError: If the accessible agents cannot be resolved (fail closed).
     """
-    resp = await _steve_get(token, AGENT_STEVE_TYPE)
+    resp = await _steve_get(token, AGENT_K8S_PATH)
     if resp.status_code != 200:
         raise RBACError(f"Rancher AIAgentConfig list returned HTTP {resp.status_code}")
 
-    data = resp.json().get("data", [])
+    body = resp.json()
+    data = body.get("items", body.get("data", []))
     return [
         _crd_to_agent_config(item)
         for item in data

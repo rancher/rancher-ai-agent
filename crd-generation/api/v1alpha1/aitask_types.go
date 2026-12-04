@@ -27,10 +27,10 @@ type AITaskSpec struct {
 	// +kubebuilder:validation:items:MaxLength=253
 	Agents []string `json:"agents,omitempty"`
 
-	// CredentialsRef is copied from the definition: the Secret with the Rancher token this task
-	// runs with.
-	// +optional
-	CredentialsRef *CredentialsSecretRef `json:"credentialsRef,omitempty"`
+	// CIBA is copied from the definition: the task runs with the definition's CIBA grant, and
+	// its write steps are approved by the approver with CIBA.
+	// +kubebuilder:validation:Required
+	CIBA CIBAIdentity `json:"ciba"`
 }
 
 // AITaskStatus defines the observed state of AITask.
@@ -47,11 +47,15 @@ type AITaskStatus struct {
 	// +optional
 	Result TaskResult `json:"result,omitempty"`
 
-	// PendingValidation is true while the run is paused (phase Running) waiting for a user to
-	// answer a human validation request, in the follow-up chat or with the
-	// ai.cattle.io/validation-response annotation.
+	// PendingValidation is true while the run is paused (phase Running) waiting for the CIBA
+	// approver to approve or deny a write step (see Approval).
 	// +optional
 	PendingValidation bool `json:"pendingValidation,omitempty"`
+
+	// Approval is the CIBA request the approver must decide on while a write step of a CIBA task
+	// waits for validation.
+	// +optional
+	Approval *CIBARequestStatus `json:"approval,omitempty"`
 }
 
 // +kubebuilder:object:root=true

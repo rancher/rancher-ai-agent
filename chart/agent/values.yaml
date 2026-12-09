@@ -11,7 +11,7 @@ mcp:
   readOnly: false
   image:
     repository: rancher/rancher-ai-mcp
-    tag: v1.1.1
+    tag: v1.1.2-alpha.1
     pullPolicy: IfNotPresent
 
 ollamaLlmModel: ""

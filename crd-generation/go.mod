@@ -1,6 +1,6 @@
 module github.com/rancher/rancher-ai-agent/crd-generation
 
-go 1.27.4
+go 1.27.5
 
 require k8s.io/apimachinery v0.37.1
 

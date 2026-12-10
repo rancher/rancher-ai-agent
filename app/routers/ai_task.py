@@ -17,7 +17,7 @@ from ..constants import (
 )
 from ..controllers.ai_task_definition import _api as _k8s_api
 from ..controllers.ai_task_definition import has_active_task, manual_task_name, not_authorized_reason
-from ..services import aitask_approval, ciba
+from ..services import ciba
 from ..services.aitask_chat import aitask_chat_id, session_token
 from ..services.auth import get_user_id_from_token
 from ..services.rbac import (
@@ -50,7 +50,7 @@ def _summary(task: dict) -> dict:
         "taskDefinitionRef": spec.get("taskDefinitionRef"),
         "trigger": (metadata.get("labels") or {}).get(LABEL_TRIGGER),
         "phase": task_status.get("phase") or "Pending",
-        "pendingValidation": bool(task_status.get("pendingValidation")),
+        "proposedChanges": int(task_status.get("proposedChanges") or 0),
         "startTime": task_status.get("startTime"),
         "completionTime": task_status.get("completionTime"),
         "createdAt": metadata.get("creationTimestamp"),
@@ -246,36 +246,6 @@ async def decide_ai_task_definition_authorization(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.post("/aitasks/{name}/approval", status_code=status.HTTP_204_NO_CONTENT)
-async def decide_ai_task_approval(
-    request: Request,
-    body: Decision,
-    name: str = Path(..., max_length=63, pattern=_LABEL_VALUE_PATTERN),
-):
-    """
-    Approve or deny the step a CIBA AITask waits on (``status.approval``).
-
-    The decision is relayed to Rancher with the caller's own login token: Rancher only accepts
-    it from the approver. The run then resumes in the background (use the follow-up chat to
-    see it streamed).
-    """
-    token = _session_token(request)
-    try:
-        task = await accessible_resource(token, AITASK_STEVE_TYPE, NAMESPACE, name)
-    except RBACError as e:
-        raise _rbac_http_error(e, "AITask")
-    uid = task.get("metadata", {}).get("uid", "")
-    item = await request.app.memory_manager.get_store().aget(AITASK_STORE_NAMESPACE, uid) if uid else None
-    pending = ((item.value if item else {}) or {}).get("pendingValidation") or {}
-    if not (task.get("status") or {}).get("pendingValidation") or not pending.get("ciba"):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="The task is not waiting for a CIBA approval")
-    try:
-        await aitask_approval.decide(token, pending, body.decision == "approve")
-    except ciba.CibaError as e:
-        raise _ciba_http_error(e, pending["ciba"].get("approver"))
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
 @router.get("/aitasks")
 async def get_ai_tasks(
     request: Request,
@@ -309,8 +279,8 @@ async def get_ai_tasks(
 async def get_ai_task(request: Request, name: str) -> JSONResponse:
     """
     Get an AITask (if the user may access it) with the outcome stored by the
-    executor (``output``/``error``, ``validationId``/``validationMessage`` while the task waits for
-    human validation, and the answered ``validations``) and the id of the user's follow-up chat on it
+    executor (``output``/``error``, and the ``proposals``: changes the run proposed instead of
+    applying them, to be applied from the follow-up chat) and the id of the user's follow-up chat on it
     (``chatId``, opened with ``/v1/ws/messages?aitask=<name>``; the chat exists once
     the user has sent a first message).
     """
@@ -327,9 +297,6 @@ async def get_ai_task(request: Request, name: str) -> JSONResponse:
         item = await request.app.memory_manager.get_store().aget(AITASK_STORE_NAMESPACE, uid) if uid else None
         stored = item.value if item else {}
         user_id = await get_user_id_from_token(request.cookies) if uid else None
-        pending_validation = (
-            (stored.get("pendingValidation") or {}) if (task.get("status") or {}).get("pendingValidation") else {}
-        )
 
         return JSONResponse(
             status_code=status.HTTP_200_OK,
@@ -339,11 +306,8 @@ async def get_ai_task(request: Request, name: str) -> JSONResponse:
                 "agents": spec.get("agents") or [],
                 "output": stored.get("output"),
                 "error": stored.get("error"),
-                "validationId": pending_validation.get("id"),
-                "validationMessage": pending_validation.get("message"),
-                "approval": pending_validation.get("ciba"),
                 "ciba": spec.get("ciba"),
-                "validations": stored.get("validations") or [],
+                "proposals": stored.get("proposals") or [],
                 "chatId": aitask_chat_id(uid, user_id) if user_id else None,
             },
         )

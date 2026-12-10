@@ -3,7 +3,8 @@ CIBA grants of AITaskDefinitions.
 
 A definition with ``spec.ciba`` runs as its approver: the approver authorizes the definition
 once, with CIBA, and every run gets a short-lived agent token minted from the refresh token of
-that approval. Write steps are approved again, one by one (``aitask_approval.py``).
+that approval. Write steps are not approved by CIBA: runs only propose them, and a user applies
+them later from the follow-up chat.
 
 The grant is kept in a Secret owned by the definition (``aitask-grant-<definition>``, labelled
 ``ai.cattle.io/task-grant=true``). Only the agent reads it. It holds:

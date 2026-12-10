@@ -232,33 +232,30 @@ async def test_get_without_stored_result(mock_request, get_resource):
 
 
 @pytest.mark.asyncio
-async def test_get_task_waiting_for_validation(mock_request, get_resource, store):
-    task = _task("t1", "2026-01-01T00:00:00Z", uid="u1", phase="Running")
-    task["status"]["pendingValidation"] = True
+async def test_get_includes_proposals(mock_request, get_resource, store):
+    task = _task("t1", "2026-01-01T00:00:00Z", uid="u1", phase="Succeeded")
+    task["status"]["proposedChanges"] = 1
     get_resource.return_value = task
-    answered = {"message": "first", "response": "yes"}
-    await store.aput(("aitasks",), "u1", {"pendingValidation": {"id": "v2", "message": "second"}, "validations": [answered]})
+    proposal = {"tool": "patchResource", "args": {"name": "web"}, "preview": {"type": "update"}}
+    await store.aput(("aitasks",), "u1", {"output": "report", "proposals": [proposal]})
 
     body = json.loads((await ai_task_router.get_ai_task(mock_request, name="t1")).body)
 
-    assert body["phase"] == "Running"
-    assert body["pendingValidation"] is True
-    assert body["validationId"] == "v2"
-    assert body["validationMessage"] == "second"
-    assert body["validations"] == [answered]
+    assert body["proposedChanges"] == 1
+    assert body["proposals"] == [proposal]
+    assert "pendingValidation" not in body
+    assert "validationId" not in body
 
 
 @pytest.mark.asyncio
-async def test_get_finished_task_has_no_validation_message(mock_request, get_resource, store):
+async def test_get_without_proposals(mock_request, get_resource, store):
     get_resource.return_value = _task("t1", "2026-01-01T00:00:00Z", uid="u1", phase="Succeeded")
-    await store.aput(("aitasks",), "u1", {"output": "report", "pendingValidation": None})
+    await store.aput(("aitasks",), "u1", {"output": "report"})
 
     body = json.loads((await ai_task_router.get_ai_task(mock_request, name="t1")).body)
 
-    assert body["pendingValidation"] is False
-    assert body["validationId"] is None
-    assert body["validationMessage"] is None
-    assert body["validations"] == []
+    assert body["proposedChanges"] == 0
+    assert body["proposals"] == []
 
 
 @pytest.mark.asyncio
@@ -453,31 +450,4 @@ async def test_authorization_decision_nothing_pending(mock_request, get_resource
         await ai_task_router.decide_ai_task_definition_authorization(
             mock_request, ai_task_router.Decision(decision="approve"), "daily",
         )
-    assert e.value.status_code == status.HTTP_409_CONFLICT
-
-
-@pytest.mark.asyncio
-async def test_task_approval_relayed(mock_request, get_resource, store):
-    task = _task("t1", "2026-01-01T00:00:00Z", uid="uid-1", phase="Running")
-    task["status"]["pendingValidation"] = True
-    get_resource.return_value = task
-    pending = {"id": "v1", "message": "m", "ciba": {"requestId": "ciba-7", "approver": "u-abc"}}
-    await store.aput(("aitasks",), "uid-1", {"pendingValidation": pending})
-
-    with patch.object(ai_task_router.aitask_approval, "decide", AsyncMock()) as decide:
-        resp = await ai_task_router.decide_ai_task_approval(mock_request, ai_task_router.Decision(decision="approve"), "t1")
-
-    assert resp.status_code == status.HTTP_204_NO_CONTENT
-    decide.assert_awaited_once_with("token", pending, True)
-
-
-@pytest.mark.asyncio
-async def test_task_approval_requires_ciba_pending(mock_request, get_resource, store):
-    task = _task("t1", "2026-01-01T00:00:00Z", uid="uid-1", phase="Running")
-    task["status"]["pendingValidation"] = True
-    get_resource.return_value = task
-    await store.aput(("aitasks",), "uid-1", {"pendingValidation": {"id": "v1", "message": "m"}})
-
-    with pytest.raises(HTTPException) as e:
-        await ai_task_router.decide_ai_task_approval(mock_request, ai_task_router.Decision(decision="approve"), "t1")
     assert e.value.status_code == status.HTTP_409_CONFLICT

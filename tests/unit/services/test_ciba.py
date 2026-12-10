@@ -1,6 +1,5 @@
 """Unit tests for the Rancher CIBA client (app/services/ciba.py)."""
 
-import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -16,12 +15,6 @@ def _resp(status_code: int, body: dict | None = None) -> httpx.Response:
 @pytest.fixture
 def post_form():
     with patch.object(ciba, "_post_form", AsyncMock()) as m:
-        yield m
-
-
-@pytest.fixture(autouse=True)
-def no_sleep():
-    with patch.object(ciba, "_sleep", AsyncMock()) as m:
         yield m
 
 
@@ -121,35 +114,6 @@ async def test_poll_server_error(post_form):
     with pytest.raises(ciba.CibaError) as e:
         await ciba.poll("a.b")
     assert type(e.value) is ciba.CibaError
-
-
-@pytest.mark.asyncio
-async def test_wait_for_token_handles_pending_slow_down_and_errors(post_form, no_sleep):
-    post_form.side_effect = [
-        _resp(400, {"error": "authorization_pending"}),
-        _resp(400, {"error": "slow_down"}),
-        _resp(500, {"error": "server_error"}),
-        _resp(200, {"access_token": "tok", "expires_in": 60}),
-    ]
-
-    token = await ciba.wait_for_token("a.b", 5, time.time() + 600)
-
-    assert token.access_token == "tok"
-    assert [c.args[0] for c in no_sleep.call_args_list] == [5, 5, 10, 10]
-
-
-@pytest.mark.asyncio
-async def test_wait_for_token_denied(post_form):
-    post_form.side_effect = [_resp(400, {"error": "authorization_pending"}), _resp(400, {"error": "access_denied"})]
-    with pytest.raises(ciba.CibaDenied):
-        await ciba.wait_for_token("a.b", 5, time.time() + 600)
-
-
-@pytest.mark.asyncio
-async def test_wait_for_token_deadline(post_form):
-    post_form.return_value = _resp(400, {"error": "authorization_pending"})
-    with pytest.raises(ciba.CibaExpired):
-        await ciba.wait_for_token("a.b", 5, time.time() - 60)
 
 
 @pytest.mark.asyncio

@@ -83,11 +83,12 @@ const (
 )
 
 // CIBAIdentity makes a task run as a Rancher user who approved it with CIBA (OpenID Connect
-// Client-Initiated Backchannel Authentication). The approver authorizes the definition once,
-// and every write step that needs human validation is approved again by the same user.
+// Client-Initiated Backchannel Authentication). The approver authorizes the definition once.
+// Write steps that need human validation are not run by the task: they are proposed, and a
+// user applies them later from the follow-up chat, as that user.
 type CIBAIdentity struct {
-	// Approver is the Rancher user ID (e.g. u-abc123) asked to authorize the task and its
-	// write steps. The task runs as this user, limited to Scopes.
+	// Approver is the Rancher user ID (e.g. u-abc123) asked to authorize the task. The task
+	// runs as this user, limited to Scopes.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256

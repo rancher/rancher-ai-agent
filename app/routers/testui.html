@@ -103,10 +103,9 @@
                 }
 
                 info.textContent = `AITask ${task.name} (definition ${task.taskDefinitionRef}, ${task.trigger || 'unknown'} trigger) - ` +
-                    `phase ${task.phase}${task.pendingValidation ? ' (pending validation)' : ''}, ` +
+                    `phase ${task.phase}${task.proposedChanges ? ` (${task.proposedChanges} proposed change(s))` : ''}, ` +
                     `completed ${task.completionTime || '-'} - chatId ${task.chatId || '-'}` +
-                    (task.ciba ? ` - runs as ${task.ciba.approver} (CIBA, scopes ${(task.ciba.scopes || []).join(' ')})` : '') +
-                    (task.approval ? ` - approval request ${task.approval.requestId} for ${task.approval.approver}, expires ${task.approval.expiresAt}` : '');
+                    (task.ciba ? ` - runs as ${task.ciba.approver} (CIBA, scopes ${(task.ciba.scopes || []).join(' ')})` : '');
                 history.replaceState(null, '', `${location.pathname}?aitask=${encodeURIComponent(name)}`);
 
                 // Existing follow-up: its history already starts with the task prompt and output.
@@ -130,21 +129,21 @@
                     }
                 } else {
                     addLine(`Task prompt: ${task.prompt || ''}`, { bold: true, className: 'seed' });
-                    for (const v of (task.validations || [])) {
-                        addLine(`The task asked for validation: ${v.message}`, { className: 'seed' });
-                        addLine(`${v.userId || 'Someone'}: ${v.response}`, { bold: true, className: 'seed' });
-                    }
-                    if (task.pendingValidation) {
-                        // The confirmation prompt itself is sent by the websocket on connect.
-                        const who = task.approval
-                            ? `Only ${task.approval.approver} can answer (CIBA request ${task.approval.requestId}). `
-                            : '';
-                        addLine(`The task is waiting for validation. ${who}Reply "yes" to approve or anything else to cancel.`,
-                            { className: 'seed', color: '#ff9800' });
-                    } else if (task.error) {
+                    if (task.error) {
                         addLine(`The task failed: ${task.error}`, { className: 'seed', color: '#c62828' });
                     } else {
                         addLine(task.output || '(no output)', { className: 'seed' });
+                    }
+                    const proposals = task.proposals || [];
+                    if (proposals.length) {
+                        addLine(`The task proposed ${proposals.length} change(s), none applied. To apply one, send its ` +
+                            `apply prompt from the report: you confirm the change here before it runs, as you.`,
+                            { className: 'seed', color: '#ff9800' });
+                        proposals.forEach((p, i) => {
+                            const r = (p.preview && p.preview.resource) || p.args || {};
+                            const target = [r.namespace, r.name].filter(Boolean).join('/');
+                            addLine(`${i + 1}. ${p.tool} ${r.kind || ''} ${target}`, { className: 'seed' });
+                        });
                     }
                 }
 

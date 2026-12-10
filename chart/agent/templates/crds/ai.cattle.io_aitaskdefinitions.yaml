@@ -83,8 +83,8 @@ spec:
                 properties:
                   approver:
                     description: |-
-                      Approver is the Rancher user ID (e.g. u-abc123) asked to authorize the task and its
-                      write steps. The task runs as this user, limited to Scopes.
+                      Approver is the Rancher user ID (e.g. u-abc123) asked to authorize the task. The task
+                      runs as this user, limited to Scopes.
                     maxLength: 256
                     minLength: 1
                     pattern: ^(u|user)-[a-z0-9]+$

@@ -29,12 +29,9 @@ from ..services.aitask_chat import (
     AITaskChat,
     TaskNotFinished,
     aitask_chat_id,
-    build_seed_messages,
     resolve_aitask_chat,
     session_token,
 )
-from ..services import aitask_approval, ciba
-from ..services.aitask_runner import load_record
 from ..services.rbac import AccessDenied, NotFound, RBACError
 from ..constants import (
     AITASK_SEED_KWARG,
@@ -92,9 +89,9 @@ async def websocket_endpoint(
 
     With ``?aitask=<name>`` the conversation is the user's follow-up on that AITask
     run: the thread id is derived from the task and the user (``thread_id`` is
-    ignored), and the first turn starts from the task prompt and output. If the
-    task is waiting for human validation, the confirmation prompt is sent on
-    connect and the user's next message is the answer, which resumes the task run.
+    ignored), and the first turn starts from the task prompt, its output and the
+    changes it proposed. The user applies a proposal by asking for it: the change is
+    confirmed in the chat, as for any other request, and runs as the user.
     """
     
     user_id = await get_user_id_from_token(websocket.cookies)
@@ -149,8 +146,6 @@ async def websocket_endpoint(
     pending_seed: list[BaseMessage] = []
     if aitask_chat:
         pending_seed = await _initial_seed(agent, base_config, aitask_chat.seed_messages)
-        if aitask_chat.pending:
-            await _send_pending_validation(websocket, aitask_chat.pending)
 
     if os.environ.get("LANGFUSE_SECRET_KEY") and os.environ.get("LANGFUSE_PUBLIC_KEY") and os.environ.get("LANGFUSE_HOST"):
         langfuse_handler = CallbackHandler()
@@ -170,18 +165,6 @@ async def websocket_endpoint(
             request_id = str(uuid.uuid4())
 
             ws_request = _parse_websocket_request(request)
-            if aitask_chat and aitask_chat.pending:
-                # The message answers the task's pending validation. The answer sends its
-                # own complete <message> blocks.
-                message_opened = False
-                if STOP_TAG in (ws_request.tags or []):
-                    continue
-                aitask_chat = await _answer_aitask_validation(websocket, llm, aitask_chat, ws_request.prompt, user_id)
-                if aitask_chat is None:
-                    await websocket.close()
-                    break
-                pending_seed = await _initial_seed(agent, base_config, aitask_chat.seed_messages)
-                continue
             if STOP_TAG in (ws_request.tags or []):
                 # Nothing is running, but a plan waiting for the user's input must be cancelled.
                 config = _build_config(base_config, request_id, ws_request)
@@ -266,7 +249,7 @@ async def _resolve_aitask_chat(websocket: WebSocket, name: str, user_id: str | N
 
     The task is read through Rancher as the user, so the user must be allowed to
     get it. Returns the thread id of the conversation and the task's chat state
-    (seed messages, or the pending validation).
+    (its seed messages).
 
     Raises:
         _AITaskChatError: If the feature is off, the user is unknown, the task is not
@@ -301,138 +284,6 @@ async def _initial_seed(agent, config: dict, seed_messages: list[BaseMessage]) -
     if state and state.values.get("messages"):
         return []
     return seed_messages
-
-
-class _TolerantSender:
-    """
-    Sends to a websocket and drops the messages once it is gone, so a resumed
-    AITask run streamed to the client always completes even if the client leaves.
-    """
-
-    def __init__(self, websocket: WebSocket):
-        self._websocket = websocket
-        self.closed = False
-
-    async def send_text(self, data: str) -> None:
-        if self.closed:
-            return
-        try:
-            await self._websocket.send_text(data)
-        except Exception:
-            logging.debug("Client gone while streaming a resumed AITask run")
-            self.closed = True
-
-
-async def _send_message(websocket, text: str) -> None:
-    """Send *text* as a complete ``<message>`` (the tags are separate frames)."""
-    await websocket.send_text("<message>")
-    await websocket.send_text(text)
-    await websocket.send_text("</message>")
-
-
-async def _send_pending_validation(websocket, pending: dict) -> None:
-    """Send the confirmation prompt of a pending validation (with who must approve it, for CIBA tasks)."""
-    ciba_request = pending.get("ciba") or {}
-    if ciba_request:
-        await _send_message(
-            websocket,
-            f"The task waits for {ciba_request.get('approver')} to approve this step "
-            f"(approval request {ciba_request.get('requestId')}, expires at {ciba_request.get('expiresAt')}).",
-        )
-    await _send_message(websocket, pending.get("message", ""))
-
-
-async def _refresh_aitask_chat(websocket: WebSocket, chat: AITaskChat, notice: str) -> AITaskChat | None:
-    """
-    Reload AITask *chat* after its validation was answered by someone else.
-
-    Sends *notice* and, if the task waits for a new validation, its prompt.
-    Returns the new chat state, or None if the task is running again (the socket
-    is then closed: there is nothing to follow up on yet).
-    """
-    await _send_message(websocket, notice)
-    try:
-        chat = await resolve_aitask_chat(
-            session_token(websocket.cookies), websocket.app.memory_manager.get_store(), chat.name,
-        )
-    except TaskNotFinished:
-        await _send_message(websocket, f"AITask {chat.name} is running again. Reopen it when it has finished.")
-        return None
-    if chat.pending:
-        await _send_pending_validation(websocket, chat.pending)
-    else:
-        await _send_message(websocket, f"AITask {chat.name} has finished, you can now continue the conversation.")
-    return chat
-
-
-async def _answer_aitask_validation(
-    websocket: WebSocket,
-    llm: BaseLanguageModel,
-    chat: AITaskChat,
-    response: str,
-    user_id: str | None,
-) -> AITaskChat | None:
-    """
-    Answer the pending validation of AITask *chat* with *response* and resume the
-    task run, streaming it to the client.
-
-    The user's decision ("yes" approves, anything else denies) is relayed to Rancher
-    as a CIBA decision with the user's own login token, so only the approver can
-    decide. The run is then resumed here with the agent token of the approval.
-    Returns the new chat state: still pending (a new validation was requested, or
-    the answer was refused), or finished with its seed messages.
-    Returns None if the socket must be closed.
-    """
-    store = websocket.app.memory_manager.get_store()
-    pending = chat.pending or {}
-    validation_id = pending.get("id", "")
-
-    record = await load_record(store, chat.uid) or {}
-    pending = record.get("pendingValidation") or {}
-    if pending.get("id") != validation_id:
-        return await _refresh_aitask_chat(websocket, chat, "This validation was already answered.")
-
-    approver = (pending.get("ciba") or {}).get("approver") or ((chat.task.get("spec") or {}).get("ciba") or {}).get("approver")
-    sender = _TolerantSender(websocket)
-    try:
-        record = await aitask_approval.answer_from_chat(
-            session_token(websocket.cookies), pending, response.strip().lower() == "yes",
-            store, llm, _streamer(sender),
-        )
-    except ciba.CibaNotFound:
-        await websocket.send_text(f'<error>{json.dumps({"message": f"Only {approver} can approve AITask {chat.name}, or the request is no longer pending."})}</error>')
-        return chat
-    except aitask_approval.ApprovalNotPending as e:
-        return await _refresh_aitask_chat(websocket, chat, f"{e}.")
-    except ciba.CibaError as e:
-        logging.error(f"Unable to relay the decision on AITask {chat.name} to Rancher: {e}")
-        await websocket.send_text(f'<error>{json.dumps({"message": str(e)})}</error>')
-        return chat
-    return await _after_resume(chat, record, sender)
-
-
-async def _after_resume(chat: AITaskChat, record: dict, sender) -> AITaskChat:
-    """The chat state after the run of *chat* was resumed in the chat, with *record* as outcome."""
-    if record.get("pendingValidation"):
-        # The new confirmation prompt was streamed with the run.
-        return AITaskChat(name=chat.name, uid=chat.uid, task=chat.task, record=record, pending=record["pendingValidation"])
-
-    if record.get("phase") == "Failed":
-        await _send_message(sender, f'The task failed: {record.get("error") or "unknown error"}')
-    return AITaskChat(
-        name=chat.name, uid=chat.uid, task=chat.task, record=record,
-        seed_messages=build_seed_messages(chat.task, record),
-    )
-
-
-def _streamer(sender: "_TolerantSender"):
-    async def stream(graph, input_data, config):
-        await sender.send_text("<message>")
-        try:
-            await _stream_agent_events(graph, input_data, config, sender)
-        finally:
-            await sender.send_text("</message>")
-    return stream
 
 
 async def _handle_single_agent_oauth(

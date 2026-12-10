@@ -34,14 +34,16 @@ AITaskDefinition ──(schedule or "run now")──▶ AITask ──(executor)�
   manual-only definitions. The user needs `patch` on the definition.
 - **Unattended execution.** The task uses a single agent or the supervisor, without the planner.
   Liz gets a special prompt: never ask questions, prefer read-only actions, write a structured
-  report, and end with a `Healthy`/`Warning`/`Critical` verdict.
+  report (with the proposed changes), and end with a `Healthy`/`Warning`/`Critical` verdict.
 - **Task identity.** Every definition names a CIBA approver (`spec.ciba`, required): the approver
-  (a person, never the agent) approves a CIBA request for the definition once, and every run, with
-  or without write steps, gets a short-lived token derived from that approval. The task only sees and does what that user and the scopes allow. See
+  (a person, never the agent) approves a CIBA request for the definition once, and every run gets
+  a short-lived token derived from that approval. The task only sees and does what that user and the scopes allow. See
   [docs/aitask-ciba.md](docs/aitask-ciba.md).
-- **Human validation.** If a tool needs approval, the run pauses instead of failing. Only the
-  approver can decide (in the follow-up chat, through the API or in Rancher), and the approved
-  step runs with the token of that approval.
+- **Propose, then apply later.** A run never pauses and never applies a tool that needs human
+  validation. It records the change as a **proposal** (with its diff preview) and lists it in the
+  report with an *apply prompt* (`status.proposedChanges` counts them). To apply one, a user
+  sends the apply prompt in the follow-up chat. The change is shown there and confirmed by the
+  user, who watches it run with their own permissions.
 - **Follow-up conversation.** A user who can read an AITask can open a private chat about its
   result ("why is cluster X critical?"). There is one conversation per run and per user. It runs
   with the user's own agents and permissions, and shows up in the normal chat list.
@@ -51,9 +53,12 @@ AITaskDefinition ──(schedule or "run now")──▶ AITask ──(executor)�
 
 ### Known limitations
 
-- A run paused for validation, or interrupted by a restart, is lost on restart and the task is
-  marked `Failed`. Approvals expire after at most 10 minutes (the task then fails). Nobody is
-  notified beyond Rancher's pending request list.
+- A run interrupted by a restart is not resumed. Nobody is notified of proposed changes: users
+  have to open the task.
+- Proposals are applied by re-running the apply prompt, not replayed as-is: the LLM in the chat
+  rebuilds the tool call, and the user checks the diff before confirming.
+- Only tools listed in an agent's `humanValidationTools` are proposed. Other write tools run
+  during the task, so every write tool should be listed there (or the run scopes kept read-only).
 - CIBA assumes Rancher returns refresh tokens (its POC doesn't yet). Without them, a definition
   stays usable only until the token of its approval expires.
 - Agent tokens (CIBA) only work on Kubernetes/Steve resource APIs: MCP tools that call `/v3` fail.
@@ -73,8 +78,8 @@ kubectl annotate aitd daily-health -n cattle-ai-agent-system --overwrite \
 kubectl get ait -n cattle-ai-agent-system -w
 ```
 
-The report is in `GET /v1/api/aitasks/<task>`. The follow-up chat (and approving a paused step
-from the chat, as the approver) is at `/ui?aitask=<task>` in the test UI.
+The report and its proposals are in `GET /v1/api/aitasks/<task>`. The follow-up chat (where you
+apply a proposal by sending its apply prompt) is at `/ui?aitask=<task>` in the test UI.
 
 ## Gaps against the v1 scope
 
@@ -84,7 +89,7 @@ from the chat, as the approver) is at `/ui?aitask=<task>` in the test UI.
 | Run now | Done |
 | One identity per task | Done: a CIBA approver per definition |
 | Non-interactive MCP agents only | Partly: `OAUTH2` agents skipped silently |
-| Action level (Report / Propose / Fix) | Partly: write actions pause for approval, no per-definition level |
+| Action level (Report / Propose / Fix) | Partly: Propose (changes are applied later from the chat), no per-definition level |
 | Mode (adaptive or single agent) | Done |
 | Conversation per task | Partly: per run and per user, no shared conversation per definition |
 | Run summary (✅/⚠️/🔴, findings, actions, skipped checks) | Partly: only the verdict is parsed |
@@ -115,12 +120,11 @@ user, which the chat doesn't support today.
 
 ### Human validation
 
-- Should tasks be **read-only** by default, with write tools disabled?
-- How are users notified that a task waits for approval? (CIBA could help, see below.)
-- **Stale approvals**: the cluster may change between the request and the approval. Options:
-  re-check the target resources before acting, expire approvals after a timeout, or re-run the
-  analysis after approval.
-- A persistent checkpointer is needed so paused runs survive restarts.
+- Tasks propose changes and never apply them. Should a definition be able to opt into **Fix**
+  (apply without a human), and with which safeguards?
+- How are users notified that a task has proposals? (A delivery channel, see above.)
+- **Stale proposals**: the cluster may change between the run and the apply. Re-running the apply
+  prompt rebuilds the diff from the current state, but the change may no longer make sense.
 
 ### Postgres storage
 
@@ -183,18 +187,16 @@ will (see Known limitations).
 The preferred way to use it: a user **approves once** when the definition is set up. The agent
 doesn't approve anything: it only stores the revocable refresh token Rancher returns for the
 user's approval (in a Secret it owns) and gets a short-lived token from it for each run, so
-scheduled runs stay unattended. Write actions ask the approver for a fresh confirmation on their
-device, which also solves the notification problem of human validation.
+scheduled runs stay unattended. Write actions are only proposed. A user applies them later in
+the follow-up chat, as themselves, so no write step depends on the approver being available.
 
 **Pros**
 
 - No long-lived token copied by hand: the stored refresh token is bound to a real user, revocable,
   and possibly read-only.
 - Runs use short-lived tokens, and rotation can be automatic.
-- The task runs as a real person, with a clear audit trail of who authorized it and who approved
-  each action.
-- Approvals go to a named approver, who is notified on their device, instead of waiting for someone
-  to open the chat.
+- The task runs as a real person, with a clear audit trail of who authorized it. Changes are
+  applied by the user who confirms them in the chat, with their own permissions.
 - No privilege escalation through Secret references: the user who grants access is the one whose
   permissions are used.
 
@@ -204,7 +206,7 @@ device, which also solves the notification problem of human validation.
 - More moving parts: OIDC client registration, refresh tokens, revocation, polling the token endpoint.
 - The task stops working if the refresh token expires (for example after a long idle time), the
   user leaves, or the grant is revoked, and someone has to approve again.
-- Write approvals need the approver to be available, so fixes can wait for a long time.
+- Fixes are never applied by the task: someone has to open the chat and apply them.
 
 ### Comparison
 
@@ -216,6 +218,6 @@ device, which also solves the notification problem of human validation.
 | Rotation | Manual | Automatic (if the provider rotates refresh tokens) |
 | If the Secret leaks | Full rights of the user until revoked | Limited to the grant (read-only if scopes are supported), revocable |
 | Task runs as | A dedicated technical user | The user who approved |
-| Approving write actions | Anyone with `patch` on the AITask, via chat or `kubectl` | A named approver, notified on their device |
+| Approving write actions | Anyone with `patch` on the AITask, via chat or `kubectl` | Proposed by the run, applied later by a user in the chat, as that user |
 | Unattended scheduled runs | Yes | Yes, while the grant is valid |
 

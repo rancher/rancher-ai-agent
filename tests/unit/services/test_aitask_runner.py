@@ -7,6 +7,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from app.services import aitask_runner
+from app.services.agent import aitask_proposals
 
 
 def _record():
@@ -24,97 +25,62 @@ def _graph(*states):
     return graph
 
 
+_CONFIG = {"configurable": {"thread_id": "aitask-uid-1", "aitask_id": "aitask-uid-1"}}
+
+
 @pytest.fixture(autouse=True)
-def _reset_claims():
-    aitask_runner._claimed_validations.clear()
+def _reset_proposals():
+    aitask_proposals.pop("aitask-uid-1")
     yield
-    aitask_runner._claimed_validations.clear()
+    aitask_proposals.pop("aitask-uid-1")
 
 
 @pytest.mark.asyncio
-async def test_finish_run_interrupt_marks_pending():
+async def test_finish_run_interrupt_fails():
     graph = _graph(SimpleNamespace(interrupts=[_interrupt()], values={}))
 
-    record = await aitask_runner.finish_run(graph, {}, _record(), {"messages": []})
+    record = await aitask_runner.finish_run(graph, _CONFIG, _record(), {"messages": []})
 
-    assert record["phase"] == "Running"
-    assert record["completionTime"] is None
-    assert record["pendingValidation"]["message"] == "<confirmation-response>{}</confirmation-response>"
-    assert record["pendingValidation"]["interruptId"] == "int-1"
+    assert record["phase"] == "Failed"
+    assert record["error"] == aitask_runner.WAITING_RUN_ERROR
+    assert record["completionTime"]
 
 
 @pytest.mark.asyncio
 async def test_finish_run_reads_state_without_result():
     state = SimpleNamespace(interrupts=[], values={"messages": [AIMessage(content="ok\nRESULT: Critical")]})
 
-    record = await aitask_runner.finish_run(_graph(state), {}, _record())
+    record = await aitask_runner.finish_run(_graph(state), _CONFIG, _record())
 
     assert record["phase"] == "Succeeded"
     assert record["result"] == "Critical"
     assert record["output"] == "ok\nRESULT: Critical"
     assert record["completionTime"]
+    assert record["proposals"] == []
 
 
-def test_claim_validation_only_once():
-    assert aitask_runner.claim_validation("v1") is True
-    assert aitask_runner.claim_validation("v1") is False
-    assert aitask_runner.claim_validation("v2") is True
+@pytest.mark.asyncio
+async def test_finish_run_collects_the_proposals_of_the_run():
+    aitask_proposals.record("aitask-uid-1", {"tool": "patchResource", "args": {"name": "web"}})
+    aitask_proposals.record("aitask-other", {"tool": "patchResource", "args": {"name": "other"}})
+    graph = _graph(SimpleNamespace(interrupts=[], values={}))
+
+    record = await aitask_runner.finish_run(graph, _CONFIG, _record(), {"messages": [AIMessage(content="done")]})
+
+    assert [p["args"]["name"] for p in record["proposals"]] == ["web"]
+    assert aitask_proposals.pop("aitask-uid-1") == []
+    assert len(aitask_proposals.pop("aitask-other")) == 1
 
 
 def test_status_patch():
     record = _record()
     assert aitask_runner.status_patch(record) == {
-        "phase": "Running", "pendingValidation": False, "approval": None, "startTime": record["startTime"],
+        "phase": "Running", "proposedChanges": 0, "startTime": record["startTime"],
     }
-    record.update(phase="Succeeded", result="Healthy", completionTime="t1")
+    record.update(phase="Succeeded", result="Healthy", completionTime="t1", proposals=[{"tool": "x"}])
     assert aitask_runner.status_patch(record)["result"] == "Healthy"
     assert aitask_runner.status_patch(record)["completionTime"] == "t1"
-
-
-@pytest.mark.asyncio
-async def test_resume_task_streams_and_records_answer():
-    graph = _graph(
-        SimpleNamespace(interrupts=[_interrupt()], values={}),
-        SimpleNamespace(interrupts=[], values={"messages": [AIMessage(content="scaled\nRESULT: Healthy")]}),
-    )
-    record = _record()
-    record["pendingValidation"] = {"id": "v1", "message": "m", "requestedAt": "t0"}
-    stream = AsyncMock()
-    answer = aitask_runner.build_validation_answer("v1", "yes", "u-1")
-
-    record = await aitask_runner.resume_task(graph, {"configurable": {}}, record, answer, stream)
-
-    graph.ainvoke.assert_not_called()
-    assert stream.call_args.args[1].resume == "yes"
-    assert record["phase"] == "Succeeded"
-    assert record["output"] == "scaled\nRESULT: Healthy"
-    assert record["validations"] == [{
-        "message": "m", "response": "yes", "userId": "u-1", "via": "ciba",
-        "requestedAt": "t0", "answeredAt": answer["answeredAt"],
-    }]
-
-
-@pytest.mark.asyncio
-async def test_resume_task_lost_checkpoint_fails():
-    graph = _graph(SimpleNamespace(interrupts=[], values={}))
-
-    record = await aitask_runner.resume_task(graph, {}, _record(), {"response": "yes"})
-
-    assert record["phase"] == "Failed"
-    assert record["error"] == aitask_runner.LOST_RUN_ERROR
-    graph.ainvoke.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_resume_task_error_fails():
-    graph = _graph(SimpleNamespace(interrupts=[_interrupt()], values={}))
-    graph.ainvoke = AsyncMock(side_effect=RuntimeError("boom"))
-
-    record = await aitask_runner.resume_task(graph, {}, _record(), {"response": "yes"})
-
-    assert record["phase"] == "Failed"
-    assert record["error"] == "boom"
-    assert len(record["validations"]) == 1
+    assert aitask_runner.status_patch(record)["proposedChanges"] == 1
 
 
 # --- credentials ---
@@ -201,4 +167,6 @@ async def test_build_task_graph_passes_token():
 
     assert build.call_args.kwargs["rancher_token"] == "task-token"
     assert build.call_args.kwargs["allow_planner"] is False
-    assert config["configurable"] == {"thread_id": "aitask-uid-1", "user_id": "aitask", "aitask": True, "agent": "a"}
+    assert config["configurable"] == {
+        "thread_id": "aitask-uid-1", "user_id": "aitask", "aitask": True, "aitask_id": "aitask-uid-1", "agent": "a",
+    }

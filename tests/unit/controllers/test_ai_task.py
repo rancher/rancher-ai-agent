@@ -8,7 +8,8 @@ from langchain_core.messages import AIMessage
 from langgraph.store.memory import InMemoryStore
 
 from app.controllers import ai_task
-from app.services import aitask_approval, aitask_grant, aitask_runner
+from app.services import aitask_grant, aitask_runner
+from app.services.agent import aitask_proposals
 from app.services.agent.loader import AuthenticationType
 
 
@@ -34,32 +35,11 @@ def run_token():
         yield m
 
 
-@pytest.fixture(autouse=True)
-def step_approval():
-    """Pauses ask the approver with CIBA (the request itself is tested in test_aitask_approval)."""
-    async def requested(store_, llm, namespace, name, uid, spec, record):
-        return record
-    with patch.object(aitask_approval, "request_step_approval", AsyncMock(side_effect=requested)) as m:
-        yield m
-
-
 @pytest.fixture
 def store():
     s = InMemoryStore()
     with patch.object(ai_task, "_store", s):
         yield s
-
-
-@pytest.fixture
-def status_patches():
-    """Status patches made with the agent service account (resume path)."""
-    calls = []
-
-    async def record(namespace, name, status):
-        calls.append(status)
-
-    with patch.object(aitask_runner, "patch_task_status", side_effect=record):
-        yield calls
 
 
 def _interrupt(message="<confirmation-response>{}</confirmation-response>", id="int-1"):
@@ -108,38 +88,63 @@ async def test_single_agent_sets_agent_in_config(store):
     assert graph.ainvoke.call_args.args[1]["configurable"]["agent"] == "rancher"
 
 
+def _proposal(name="web"):
+    return {"tool": "patchResource", "args": {"name": name}, "preview": {"type": "update", "resource": {"kind": "Deployment", "namespace": "default", "name": name}}}
+
+
+def _proposing_graph(proposals=(), output="Proposed a fix\nRESULT: Warning", error=None):
+    """A graph whose run records *proposals* (as the human validation middleware does) and then returns or raises."""
+    graph = _graph(output=output)
+
+    async def run(input_data, config):
+        for proposal in proposals:
+            aitask_proposals.record(config["configurable"]["aitask_id"], proposal)
+        if error:
+            raise error
+        return {"messages": [AIMessage(content=output)]}
+    graph.ainvoke = AsyncMock(side_effect=run)
+    return graph
+
+
 @pytest.mark.asyncio
-async def test_interrupt_pauses_task_for_validation(store):
+async def test_run_stores_proposals(store):
+    graph = _proposing_graph([_proposal("web"), _proposal("api")])
+    status, stored, _ = await _run(graph, [_cfg()], store)
+
+    configurable = graph.ainvoke.call_args.args[1]["configurable"]
+    assert configurable["aitask_id"] == "aitask-uid-1"
+    assert status["phase"] == "Succeeded"
+    assert status["proposedChanges"] == 2
+    assert [p["args"]["name"] for p in stored["proposals"]] == ["web", "api"]
+    assert aitask_proposals.pop("aitask-uid-1") == []  # collected
+
+
+@pytest.mark.asyncio
+async def test_run_without_proposals(store):
+    status, stored, _ = await _run(_graph(), [_cfg()], store)
+    assert status["proposedChanges"] == 0
+    assert stored["proposals"] == []
+
+
+@pytest.mark.asyncio
+async def test_failed_run_keeps_its_proposals(store):
+    graph = _proposing_graph([_proposal()], error=RuntimeError("boom"))
+    status, stored, _ = await _run(graph, [_cfg()], store)
+
+    assert status["phase"] == "Failed"
+    assert status["proposedChanges"] == 1
+    assert stored["error"] == "boom"
+    assert aitask_proposals.pop("aitask-uid-1") == []
+
+
+@pytest.mark.asyncio
+async def test_interrupted_run_fails_instead_of_waiting(store):
     status, stored, _ = await _run(_graph(interrupts=[_interrupt()]), [_cfg()], store)
 
-    assert status["phase"] == "Running"
-    assert status["pendingValidation"] is True
-    assert "completionTime" not in status
-    assert "result" not in status
-    assert stored["phase"] == "Running"
-    assert stored["error"] is None
-    assert stored["output"] is None
-    pending = stored["pendingValidation"]
-    assert pending["message"] == "<confirmation-response>{}</confirmation-response>"
-    assert pending["interruptId"] == "int-1"
-    assert pending["id"]
-
-
-@pytest.mark.asyncio
-async def test_pending_task_fails_on_restart(store):
-    graph = _graph()
-    pending = {"id": "v1", "message": "m", "requestedAt": "t"}
-    await store.aput(ai_task.AITASK_STORE_NAMESPACE, "uid-1", {
-        **aitask_runner.new_record("t1", {"prompt": "check clusters"}), "pendingValidation": pending,
-    })
-
-    status, stored, _ = await _run(graph, [_cfg()], store, status={"phase": "Running", "pendingValidation": True})
-
-    graph.ainvoke.assert_not_called()
     assert status["phase"] == "Failed"
-    assert status["pendingValidation"] is False
-    assert stored["error"] == aitask_runner.LOST_RUN_ERROR
-    assert stored["pendingValidation"] is None
+    assert "pendingValidation" not in status
+    assert stored["error"] == aitask_runner.WAITING_RUN_ERROR
+    assert stored["completionTime"]
 
 
 @pytest.mark.asyncio
@@ -191,101 +196,15 @@ async def test_startup_uses_sqlite_store_and_cleanup_closes_it(tmp_path, monkeyp
     assert ai_task._sqlite_conn is None
 
 
-# --- resuming a paused run (after the approver decided) ---
-
-async def _pending_store(store, validation_id="v1"):
-    record = aitask_runner.new_record("t1", {"taskDefinitionRef": "daily", "prompt": "check clusters"})
-    record["pendingValidation"] = {"id": validation_id, "interruptId": "int-1", "message": "<confirmation-response>{}</confirmation-response>", "requestedAt": "t0"}
-    await store.aput(ai_task.AITASK_STORE_NAMESPACE, "uid-1", record)
-    return record
-
-
-def _resumable_graph(output="Scaled\nRESULT: Healthy", interrupts_after=()):
-    """A graph waiting on an interrupt, and whose state after the resume has *interrupts_after*."""
-    graph = MagicMock()
-    graph.ainvoke = AsyncMock(return_value={"messages": [AIMessage(content=output)]})
-    graph.aget_state = AsyncMock(side_effect=[
-        SimpleNamespace(interrupts=[_interrupt()], values={}),
-        SimpleNamespace(interrupts=list(interrupts_after), values={}),
-    ])
-    return graph
-
-
-async def _continue(graph, store, record, token=None):
-    answer = aitask_runner.build_validation_answer(record["pendingValidation"]["id"], "yes", "u-abc")
-    with patch.object(aitask_runner, "load_agent_configs", return_value=[_cfg()]), \
-         patch.object(aitask_runner, "build_agent_from_configs", AsyncMock(return_value=(graph, [{"name": "rancher"}]))) as build:
-        await aitask_runner.continue_task(store, MagicMock(), "ns", "t1", "uid-1", dict(SPEC), record, answer, token=token)
-    item = await store.aget(ai_task.AITASK_STORE_NAMESPACE, "uid-1")
-    return item.value, build
-
-
-@pytest.mark.asyncio
-async def test_resume_with_approval_token(store, status_patches, run_token):
-    record = await _pending_store(store)
-    graph = _resumable_graph()
-
-    stored, build = await _continue(graph, store, record, token="approval-token")
-
-    assert graph.ainvoke.call_args.args[0].resume == "yes"
-    assert graph.ainvoke.call_args.args[1]["configurable"]["thread_id"] == "aitask-uid-1"
-    assert build.call_args.kwargs["rancher_token"] == "approval-token"
-    run_token.assert_not_called()
-    assert stored["phase"] == "Succeeded"
-    assert stored["result"] == "Healthy"
-    assert stored["validations"][0]["via"] == "ciba"
-    assert status_patches[0] == {"pendingValidation": False, "approval": None}
-    assert status_patches[-1]["phase"] == "Succeeded"
-
-
-@pytest.mark.asyncio
-async def test_resume_without_approval_token_uses_grant(store, status_patches, run_token):
-    record = await _pending_store(store)
-
-    _, build = await _continue(_resumable_graph(), store, record)
-
-    run_token.assert_awaited_once_with("ns", "daily", CIBA)
-    assert build.call_args.kwargs["rancher_token"] == "agent-token"
-
-
-@pytest.mark.asyncio
-async def test_second_interrupt_keeps_task_pending(store, status_patches, step_approval):
-    record = await _pending_store(store)
-    graph = _resumable_graph(interrupts_after=[_interrupt(message="second")])
-
-    stored, _ = await _continue(graph, store, record, token="approval-token")
-
-    step_approval.assert_awaited_once()
-    assert stored["phase"] == "Running"
-    assert stored["pendingValidation"]["message"] == "second"
-    assert stored["pendingValidation"]["id"] != "v1"
-    assert len(stored["validations"]) == 1
-    assert status_patches[-1] == {"phase": "Running", "pendingValidation": True, "approval": None, "startTime": stored["startTime"]}
-
-
-@pytest.mark.asyncio
-async def test_lost_checkpoint_fails_task(store, status_patches):
-    record = await _pending_store(store)
-    graph = _graph()  # not waiting on an interrupt
-
-    stored, _ = await _continue(graph, store, record, token="approval-token")
-
-    graph.ainvoke.assert_not_called()
-    assert stored["phase"] == "Failed"
-    assert stored["error"] == aitask_runner.LOST_RUN_ERROR
-    assert status_patches[-1]["phase"] == "Failed"
-
-
 # --- CIBA identity ---------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_run_without_validation_uses_grant_token(store, run_token, step_approval, monkeypatch):
+async def test_run_uses_grant_token(store, run_token, monkeypatch):
     monkeypatch.setenv("RANCHER_API_TOKEN", "dev-token")  # never used by task runs
     status, stored, build = await _run(_graph(), [_cfg()], store)
 
     run_token.assert_awaited_once_with("ns", "daily", CIBA)
     assert build.call_args.kwargs["rancher_token"] == "agent-token"
-    step_approval.assert_not_called()
     assert status["phase"] == "Succeeded"
     assert stored["phase"] == "Succeeded"
 
@@ -315,18 +234,3 @@ async def test_run_not_authorized_fails(store, run_token):
     assert stored["error"] == "not authorized"
     build.assert_not_called()
     graph.ainvoke.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_pause_requests_step_approval(store, step_approval):
-    async def requested(store_, llm, namespace, name, uid, spec, record):
-        record["pendingValidation"]["ciba"] = {"requestId": "ciba-7", "expiresAt": "t9", "approver": "u-abc"}
-        return record
-    step_approval.side_effect = requested
-
-    status, stored, _ = await _run(_graph(interrupts=[_interrupt()]), [_cfg()], store)
-
-    step_approval.assert_awaited_once()
-    assert status["pendingValidation"] is True
-    assert status["approval"] == {"requestID": "ciba-7", "expiresAt": "t9"}
-    assert stored["pendingValidation"]["ciba"]["requestId"] == "ciba-7"

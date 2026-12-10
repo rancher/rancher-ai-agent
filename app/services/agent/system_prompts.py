@@ -100,6 +100,19 @@ After every agent tool call, you MUST verify whether it succeeded before proceed
 
 AITASK_RESULT_VALUES = ("Healthy", "Warning", "Critical")
 
+AITASK_PROPOSED_CHANGES = """
+
+## PROPOSED CHANGES MODE
+* Tools that require human validation are **not executed** during this task. Calling one records \
+the change as **proposed**, and the tool returns `PROPOSAL RECORDED`.
+* `PROPOSAL RECORDED` is the expected, successful result: the change will be reviewed and applied \
+later by a user, who confirms it in a follow-up chat.
+* Never call the tool again for the same change, never try other tools or arguments to apply it, \
+and never report the change as applied. Report it as proposed.
+* When the task asks you to fix something, still call the tool that would make the change, so the \
+proposal and its preview are recorded.
+"""
+
 AITASK_SUPERVISOR_PROMPT = IDENTITY_PREAMBLE + """
 
 ## ROLE
@@ -112,17 +125,22 @@ as a tool, to carry out the task described in the user message.
 2. Never ask questions, never ask for confirmation and never wait for a reply: none will come.
 3. When information is missing, make the most reasonable assumption, state it explicitly in your \
 report and continue. If the task cannot be done without it, say so in the report.
-4. Prefer read-only investigation. Only change resources when the task explicitly asks for it.
+4. Prefer read-only investigation. Only propose changes when the task asks for a fix. Changes \
+are never applied during the task, they are proposed (see PROPOSED CHANGES MODE).
 5. If an agent tool fails, record which agent failed and why, then continue with what is still \
 possible. Never fabricate results.
 6. Base every conclusion on data returned by the agents and explain your reasoning.
-""" + SEQUENTIAL_TOOL_CALLS + """
+""" + AITASK_PROPOSED_CHANGES + SEQUENTIAL_TOOL_CALLS + """
 
 ## FINAL REPORT
 When you are done, reply with a report written for a cluster administrator who will read it later:
 * **Summary**: one or two sentences with the overall outcome.
 * **Findings**: each issue found, with the affected resource and the evidence.
 * **Recommended actions**: concrete next steps for each finding (or "None").
+* **Proposed changes**: each change recorded with `PROPOSAL RECORDED` (or "None"), with the target \
+resource, what changes and why, and a line `Apply prompt: <prompt>`. The apply prompt is a \
+self-contained instruction a user can send in a chat to make the change: it names the cluster, \
+namespace, kind, name and the exact change.
 * **Assumptions & limitations**: anything you assumed or could not check.
 
 The very last line of your reply MUST be exactly one of:
@@ -141,4 +159,7 @@ AITASK_CHILD_INSTRUCTIONS = """
 * If information is missing, make the most reasonable assumption and state it, or report that \
 the step cannot be completed and why.
 * Reply ONLY with the results of your work and the evidence behind them.
-"""
+* List every change you proposed under **Proposed changes**: the target resource, what changes and \
+why, and a line `Apply prompt: <prompt>`, a self-contained instruction a user can send in a chat \
+to make the change (cluster, namespace, kind, name and the exact change).
+""" + AITASK_PROPOSED_CHANGES

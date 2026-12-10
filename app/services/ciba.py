@@ -23,7 +23,6 @@ import asyncio
 import base64
 import logging
 import os
-import time
 from dataclasses import dataclass
 
 import httpx
@@ -268,52 +267,6 @@ async def poll(auth_req_id: str, interval: int = DEFAULT_INTERVAL) -> TokenRespo
     if error == "invalid_grant":
         raise CibaInvalidGrant("The approval request is unknown or was already used")
     raise CibaError(f"Rancher token endpoint returned HTTP {resp.status_code}: {error} {description}".strip())
-
-
-async def wait_for_token(
-    auth_req_id: str,
-    interval: int,
-    deadline: float,
-    wake: "asyncio.Event | None" = None,
-) -> TokenResponse:
-    """
-    Poll for *auth_req_id* until the user decides or the request expires (*deadline*, a
-    ``time.time()`` value). Honours ``interval`` and ``slow_down``, and retries transient errors.
-    Setting *wake* polls right away (e.g. after the user decided in the chat).
-
-    Raises:
-        CibaDenied / CibaExpired / CibaInvalidGrant / CibaNotConfigured.
-    """
-    interval = max(1, interval or DEFAULT_INTERVAL)
-    while True:
-        await _sleep(interval, wake)
-        try:
-            result = await poll(auth_req_id, interval)
-        except (CibaDenied, CibaExpired, CibaInvalidGrant, CibaNotConfigured):
-            raise
-        except CibaError as e:
-            if time.time() > deadline + interval:
-                raise CibaExpired(f"The approval request expired ({e})")
-            logging.warning(f"Polling CIBA request {request_id_of(auth_req_id)} failed, retrying: {e}")
-            continue
-        if isinstance(result, TokenResponse):
-            return result
-        if isinstance(result, SlowDown):
-            interval = result.interval
-        if time.time() > deadline + interval:
-            # Rancher keeps expired requests for a while and answers expired_token; this is a fallback.
-            raise CibaExpired("The approval request expired before the approver decided")
-
-
-async def _sleep(seconds: float, wake: "asyncio.Event | None") -> None:
-    if wake is None:
-        await asyncio.sleep(seconds)
-        return
-    try:
-        await asyncio.wait_for(wake.wait(), timeout=seconds)
-        wake.clear()
-    except asyncio.TimeoutError:
-        pass
 
 
 async def refresh(refresh_token: str) -> TokenResponse:

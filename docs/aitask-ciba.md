@@ -4,7 +4,7 @@ This guide shows how to make an `AITaskDefinition` run as a real Rancher user wh
 with **CIBA** (OpenID Connect Client-Initiated Backchannel Authentication). With CIBA, you don't
 copy a long-lived token into a Secret.
 
-The flow has two approvals:
+The flow is **authorize once, propose, then apply later**:
 
 1. **The approver authorizes the definition once.** The agent sends a CIBA request to the
    approver (`spec.ciba.approver`), and the approver approves it in Rancher or the chat. The agent
@@ -12,12 +12,17 @@ The flow has two approvals:
    refresh token, in a Secret it owns). Every run (scheduled or "run now") uses it to get a
    short-lived token that acts as the approver, limited by the scopes, without asking again. The
    approver can revoke it at any time, and a change of approver or scopes asks again.
-2. **The approver approves each write step.** When a run reaches a tool that needs human
-   validation, the run pauses. The agent asks the same user to approve that step, and the step
-   runs with the token of that approval.
+2. **Runs propose changes, they never apply them.** When a run reaches a tool that needs human
+   validation, the tool is not run. The change is recorded as a **proposal**, with its diff
+   preview, and the run goes on. The run never waits for anyone. The report lists each
+   proposal with an *apply prompt*.
+3. **A user applies a proposal from the follow-up chat.** The user sends the apply prompt in the
+   chat. The agent shows the change, the user confirms it, and it runs with **the user's own**
+   permissions, while they watch.
 
 The token's permissions are the **intersection** of the scopes defined by the admin (in the
-agent's `OIDCClient`) and the approver's own Rancher permissions.
+agent's `OIDCClient`) and the approver's own Rancher permissions. Because runs only propose
+changes, the scopes of a definition can be **read-only**.
 
 
 > **Assumption: refresh tokens.** The agent uses the `refresh_token` returned with the agent
@@ -82,18 +87,6 @@ spec:
           - verbs: ["get", "list", "watch"]
             apiGroups: ["apps"]
             resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
-      - name: fix-workloads
-        description: "Scale and restart deployments, delete pods"
-        rules:
-          - verbs: ["get", "list", "watch"]
-            apiGroups: ["ai.cattle.io"]
-            resources: ["aiagentconfigs"]
-          - verbs: ["get", "list", "patch", "update"]
-            apiGroups: ["apps"]
-            resources: ["deployments", "deployments/scale"]
-          - verbs: ["delete"]
-            apiGroups: [""]
-            resources: ["pods"]
 EOF
 ```
 
@@ -101,7 +94,7 @@ EOF
 > lists the `AIAgentConfig`s with the agent token to find the agents the approver may use. If the
 > token's scopes don't allow `get`, `list` and `watch` on `aiagentconfigs` (`ai.cattle.io`), Rancher
 > answers 401 and the task fails with *Rancher AIAgentConfig list returned HTTP 401*. So **every
-> scope set used by a definition must include this rule** (it is in both scopes above). This is a
+> scope set used by a definition must include this rule** (it is in the scope above). This is a
 > temporary requirement: how the agent resolves its agents with an agent token has to be
 > reviewed, and the requirement may go away.
 
@@ -133,7 +126,7 @@ helm upgrade rancher-ai-agent ./chart/agent -n $NS --reuse-values \
 ```sh
 export AGENTIC_TASK_ENABLED=true CIBA_ENABLED=true RANCHER_URL=$RANCHER
 export CIBA_CLIENT_ID="$CLIENT_ID" CIBA_CLIENT_SECRET="$CLIENT_SECRET"
-unset RANCHER_API_TOKEN   # it overrides the caller's login token, so approvals from the chat fail
+unset RANCHER_API_TOKEN   # it overrides the caller's login token, so decisions relayed by the agent fail
 ```
 
 ## 3. Find the approver's user ID
@@ -150,23 +143,27 @@ those permissions and never add to them.
 
 ## 4. Create a definition that uses CIBA
 
-`spec.ciba` is required: every run of the task, with or without write steps, uses a token of
+`spec.ciba` is required: every run of the task uses a token of
 this authorization.
 
+The definition **must be in `cattle-ai-agent-system`**: the agent only watches that namespace.
+A definition anywhere else is ignored. Its `READY`, `AUTHORIZATION` and `NEXT RUN` columns stay
+empty, and nobody is asked to authorize it.
+
 ```sh
-kubectl apply -f - <<EOF
+kubectl apply -f - <<'EOF'
 apiVersion: ai.cattle.io/v1alpha1
 kind: AITaskDefinition
 metadata:
   name: daily-health
-  namespace: $NS
+  namespace: cattle-ai-agent-system
 spec:
   displayName: Daily cluster health
-  prompt: Check the health of all downstream clusters and report problems.
+  prompt: add a foo:bar label to all deployments in cattle-fleet-system namespace, and then create a nginx deployment in that namesapce with default values all in the local cluster.
   schedule: "@daily"
   ciba:
-    approver: u-abc123                       # from step 3
-    scopes: [read-clusters, fix-workloads]   # scopes of the OIDCClient
+    approver: user-c6hlr                       # from step 3
+    scopes: [read-clusters]                  # scopes of the OIDCClient
 EOF
 ```
 
@@ -180,7 +177,7 @@ Check the request:
 ```sh
 kubectl get aitd daily-health -n $NS                     # AUTHORIZATION column: Pending
 kubectl get aitd daily-health -n $NS -o jsonpath='{.status.authorization}' | jq
-# {"state":"Pending","approver":"u-abc123","scopes":["fix-workloads","read-clusters"],
+# {"state":"Pending","approver":"u-abc123","scopes":["read-clusters"],
 #  "requestID":"ciba-0123456789abcdef","expiresAt":"...","message":"Waiting for u-abc123 ..."}
 ```
 
@@ -240,54 +237,54 @@ kubectl annotate aitd daily-health -n $NS --overwrite \
 curl -sk -X POST "$AGENT/v1/api/aitaskdefinitions/daily-health/run" -H "Cookie: R_SESS=$LOGIN_TOKEN"
 
 kubectl get ait -n $NS -w
-curl -sk "$AGENT/v1/api/aitasks/<task>" -H "Cookie: R_SESS=$LOGIN_TOKEN" | jq '.phase, .result, .output'
+curl -sk "$AGENT/v1/api/aitasks/<task>" -H "Cookie: R_SESS=$LOGIN_TOKEN" | jq '.phase, .result, .output, .proposals'
 ```
 
 Runs of a definition that is not `Authorized` are skipped. The agent logs the reason, and
 `run` returns `409` with the reason.
 
-## 7. Approve a write step
+## 7. Review and apply proposed changes
 
 When a run reaches a tool that needs human validation (`humanValidationTools` of the agent),
-the task pauses and the agent sends a CIBA request to the approver. The binding message
-describes the action, for example `patch Deployment default/web (AITask daily-health-1a2b3c)`.
+the tool is **not run**. The change is recorded as a proposal, and the run continues and
+finishes as usual. The task never waits for anyone.
 
 ```sh
-kubectl get ait <task> -n $NS        # VALIDATION: true
-kubectl get ait <task> -n $NS -o jsonpath='{.status.approval}'
-# {"requestID":"ciba-fedcba9876543210","expiresAt":"..."}
+kubectl get ait <task> -n $NS        # PROPOSALS: 1
+curl -sk "$AGENT/v1/api/aitasks/<task>" -H "Cookie: R_SESS=$LOGIN_TOKEN" | jq '.proposals'
+# [{"tool":"patchResource","args":{...},"preview":{"type":"update","resource":{...},"payload":{...}},
+#   "agent":"rancher","proposedAt":"..."}]
 ```
 
-The approver decides in one of three places:
+The report has a **Proposed changes** section. Each item names the resource, what changes and
+why, and has an `Apply prompt:` line.
 
-- **In the follow-up chat** (`/ui?aitask=<task>` in the test UI, or the Rancher UI). It shows
-  the planned change and who must approve it. Reply `yes` to approve, or anything else to deny.
-  The run resumes in the chat and streams there.
-- TODO NOT WORKING! **Through the agent API**. The run resumes in the background:
+To apply a proposal:
 
-  ```sh
-  curl -sk -X POST "$AGENT/v1/api/aitasks/<task>/approval" \
-    -H "Cookie: R_SESS=$LOGIN_TOKEN" -H 'Content-Type: application/json' -d '{"decision":"approve"}'
-  ```
+1. Open the follow-up chat (`/ui?aitask=<task>` in the test UI, or the Rancher UI). It starts
+   with the report and the list of proposals.
+2. Send the apply prompt (or ask in your own words). The agent rebuilds the change from the
+   current state of the cluster and shows it (for example a YAML diff).
+3. Confirm it. The change runs **as you**, with your own Rancher permissions, not with the task's
+   token or scopes. Anyone who can read the task and has the permissions can apply a proposal,
+   not only the approver.
 
-- **Directly in Rancher**, with `GET /oidc/ciba/requests` and `POST /oidc/ciba/requests/{requestID}`
-  as in step 5(b).
+Notes:
 
-What happens next:
-
-| Outcome | Result |
-| :--- | :--- |
-| Approved | The step runs with the token of this approval, and the run continues. A later write step asks again. |
-| Denied | The step is skipped (as if the user answered "no"). The run continues and writes its report. |
-| Expired (nobody decided in time) | The task is `Failed`: *The approval request expired before u-abc123 decided*. |
-| Another user answers | Rancher answers `404`. The chat shows *Only u-abc123 can approve ...* and the API returns `404`. The request stays pending. |
-
-Only the approver can decide: there is no other way to answer a validation.
+- Runs record at most one proposal per resource: if the model proposes a change for the same
+  resource again, the new proposal replaces the old one. After `AITASK_MAX_PROPOSALS` proposals
+  (10 by default), more are refused, and the model is told to write its report.
+- Only tools listed in `humanValidationTools` are proposed. Any other write tool would really run
+  during the task, so list every write tool there, or keep the scopes of the definition
+  read-only.
+- The cluster may have changed since the run. Check the diff shown in the chat before you
+  confirm.
 
 ## 8. Troubleshooting
 
 | Symptom | Cause / fix |
 | :--- | :--- |
+| `READY`, `AUTHORIZATION` and `NEXT RUN` are empty (`status` is not set at all) | The agent isn't handling the definition. Check that it is in `cattle-ai-agent-system` (`kubectl get aitd -A`): definitions in other namespaces are ignored. Otherwise check that the agent runs with `agenticTask.enabled=true` (`AGENTIC_TASK_ENABLED=true` locally), and look in its logs for *authorization failed*. |
 | `status.authorization.state: Failed`, *Rancher user u-... doesn't exist* | Wrong approver ID. Use the ID from step 3. |
 | The request always expires | Nobody approved it in time. If the agent couldn't check the user (no RBAC on `users`), it may also be a wrong approver: Rancher accepts requests for unknown users silently. |
 | *CIBA is not enabled in the agent* / *client Secret is not configured* | Step 2.3. The agent retries every minute once it is configured. |
@@ -298,4 +295,5 @@ Only the approver can decide: there is no other way to answer a validation.
 | *Rancher AIAgentConfig list returned HTTP 401* | The scopes of the definition don't allow reading `aiagentconfigs`. Add the rule to the OIDCClient scopes (see the note in step 2.1) and authorize the definition again (step 5(c)): tokens already issued keep their old scopes. |
 | A tool fails with 403 | The scopes don't allow it, or the approver can't do it. Remember that Steve needs `get` and `list`. |
 | *Rancher rejected your token for approvals* | Use a login token (`R_SESS`), not an API key. When running the agent locally, unset `RANCHER_API_TOKEN`: it overrides the caller's token. |
-| A paused task is `Failed` after an agent restart | Paused runs are kept in memory only. |
+| A run was `Failed` with *The run stopped waiting for input* | Something in the run asked for input (e.g. an interrupt that isn't a human validation). AITasks run unattended, so the run is failed instead of waiting. |
+| The report says a change was applied, but nothing changed | Runs never apply changes that need human validation. Check `.proposals` and apply the change from the follow-up chat (step 7). |

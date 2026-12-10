@@ -28,9 +28,9 @@ spec:
     - jsonPath: .status.result
       name: Result
       type: string
-    - jsonPath: .status.pendingValidation
-      name: Validation
-      type: boolean
+    - jsonPath: .status.proposedChanges
+      name: Proposals
+      type: integer
     - jsonPath: .status.startTime
       name: Started
       priority: 1
@@ -81,8 +81,8 @@ spec:
                 properties:
                   approver:
                     description: |-
-                      Approver is the Rancher user ID (e.g. u-abc123) asked to authorize the task and its
-                      write steps. The task runs as this user, limited to Scopes.
+                      Approver is the Rancher user ID (e.g. u-abc123) asked to authorize the task. The task
+                      runs as this user, limited to Scopes.
                     maxLength: 256
                     minLength: 1
                     pattern: ^(u|user)-[a-z0-9]+$
@@ -127,25 +127,9 @@ spec:
           status:
             description: AITaskStatus defines the observed state of AITask.
             properties:
-              approval:
-                description: |-
-                  Approval is the CIBA request the approver must decide on while a write step of a CIBA task
-                  waits for validation.
-                properties:
-                  expiresAt:
-                    format: date-time
-                    type: string
-                  requestID:
-                    type: string
-                type: object
               completionTime:
                 format: date-time
                 type: string
-              pendingValidation:
-                description: |-
-                  PendingValidation is true while the run is paused (phase Running) waiting for the CIBA
-                  approver to approve or deny a write step (see Approval).
-                type: boolean
               phase:
                 description: TaskPhase is the lifecycle phase of an AITask.
                 enum:
@@ -154,6 +138,14 @@ spec:
                 - Succeeded
                 - Failed
                 type: string
+              proposedChanges:
+                description: |-
+                  ProposedChanges is the number of changes the run proposed. Runs never apply changes that
+                  need human validation: they propose them, and a user applies them later from the
+                  follow-up chat.
+                format: int32
+                minimum: 0
+                type: integer
               result:
                 description: Result is the overall health verdict of the task.
                 enum:

@@ -1,7 +1,7 @@
 import json
 import logging
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 import langgraph.types
 from langchain.agents.middleware import wrap_tool_call
 from langchain.messages import ToolMessage
@@ -12,6 +12,7 @@ from langgraph.config import get_config
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
+from .. import aitask_proposals
 from .._constants import INTERRUPT_CANCEL_MESSAGE
 from ..loader import AgentConfig
 from .ui_tools import _dispatch_ui_tools
@@ -35,6 +36,10 @@ def human_validation_middleware(
        skipped and a ``ToolMessage`` with ``INTERRUPT_CANCEL_MESSAGE`` is returned so
        that ``cancel_human_validation_middleware`` can end the graph gracefully.
     4. On confirmation the real tool is executed.
+
+    In AITask runs (``configurable["aitask"]``) nobody can confirm: the tool is not executed
+    and the change is recorded as a proposal instead (``aitask_proposals``). The tool result
+    tells the model this is the expected outcome, so it carries on without retrying.
     """
 
     @wrap_tool_call
@@ -66,6 +71,9 @@ def human_validation_middleware(
                 tool_call_id=tool_call["id"],
                 additional_kwargs=additional_kwargs,
             )
+
+        if interrupt_message and config.get("configurable", {}).get("aitask"):
+            return _propose(interrupt_message, tool_call, agent_config, config, additional_kwargs)
 
         if interrupt_message:
             logging.debug(f"Confirmation interrupt triggered for tool '{tool_call['name']}'")
@@ -136,6 +144,75 @@ def human_validation_middleware(
             )
 
     return human_validation
+
+
+_PROPOSAL_RECORDED = (
+    "PROPOSAL RECORDED (success). In this task, tools that change resources only record the change "
+    "as proposed: this is the expected and final outcome of this call. A user will review and apply "
+    "the change later. Do NOT call this tool again for this change, and do NOT try another tool or "
+    "different arguments to apply it. List it under \"Proposed changes\" in your report, with an "
+    "apply prompt, and continue with the task.\nProposed change:\n{preview}"
+)
+_PROPOSAL_ALREADY_RECORDED = (
+    "PROPOSAL ALREADY RECORDED (success). A change for this resource was already proposed; it is now "
+    "replaced by this one. Stop proposing this change and write the report.\nProposed change:\n{preview}"
+)
+_PROPOSAL_LIMIT = (
+    "PROPOSAL LIMIT REACHED. This task has proposed the maximum number of changes; this one was not "
+    "recorded. Do not call any more tools that change resources: write the final report now."
+)
+
+
+def _confirmation_payload(interrupt_message: str):
+    """The JSON payload of a ``<confirmation-response>`` message (the message itself if it isn't JSON)."""
+    payload = interrupt_message.strip()
+    prefix, suffix = "<confirmation-response>", "</confirmation-response>"
+    if payload.startswith(prefix) and payload.endswith(suffix):
+        payload = payload[len(prefix):-len(suffix)]
+    try:
+        data = json.loads(payload)
+    except (json.JSONDecodeError, TypeError):
+        return payload
+    if isinstance(data, list) and len(data) == 1:
+        data = data[0]
+    return data
+
+
+def _propose(
+    interrupt_message: str,
+    tool_call: dict,
+    agent_config: AgentConfig,
+    config: dict,
+    additional_kwargs: dict,
+) -> ToolMessage:
+    """Record *tool_call* as a proposed change of the AITask run, without executing it."""
+    configurable = config.get("configurable", {})
+    task_id = configurable.get("aitask_id") or configurable.get("thread_id", "")
+    preview = _confirmation_payload(interrupt_message)
+    proposal = {
+        "tool": tool_call["name"],
+        "args": tool_call.get("args") or {},
+        "preview": preview,
+        "agent": getattr(agent_config, "name", ""),
+        "proposedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    outcome = aitask_proposals.record(task_id, proposal)
+    logging.info(f"AITask {task_id}: tool '{tool_call['name']}' proposed ({outcome.value})")
+
+    preview_text = preview if isinstance(preview, str) else json.dumps(preview, indent=2)
+    if outcome == aitask_proposals.RecordOutcome.LIMIT:
+        content = _PROPOSAL_LIMIT
+    elif outcome == aitask_proposals.RecordOutcome.REPLACED:
+        content = _PROPOSAL_ALREADY_RECORDED.format(preview=preview_text)
+    else:
+        content = _PROPOSAL_RECORDED.format(preview=preview_text)
+    return ToolMessage(
+        content=content,
+        name=tool_call["name"],
+        tool_call_id=tool_call["id"],
+        status="success",
+        additional_kwargs={**additional_kwargs, "aitask_proposal": outcome != aitask_proposals.RecordOutcome.LIMIT},
+    )
 
 
 async def _should_interrupt(

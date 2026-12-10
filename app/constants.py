@@ -51,5 +51,3 @@ TRIGGER_MANUAL = "manual"
 ANNOTATION_AUTHORIZE_REQUESTED_AT = "ai.cattle.io/authorize-requested-at"
 # Secrets owned by the agent with the CIBA grant of an AITaskDefinition.
 LABEL_TASK_GRANT = "ai.cattle.io/task-grant"
-# "via" of validation answers given with CIBA (the approver decided in Rancher or the chat).
-VALIDATION_VIA_CIBA = "ciba"

@@ -11,11 +11,10 @@ The task output is read from the LangGraph store (written by the executor) and
 added as the first two messages of the conversation (task prompt and task
 output) on the user's first turn. From then on it is a normal chat thread.
 
-A task waiting for human validation can be opened too: the chat shows the
-confirmation prompt. The answer is relayed to Rancher as the user's CIBA decision
-(only the approver can decide) and the task run is resumed in the chat (see
-``routers/websocket.py``). The answers are part of the seed of the
-conversation once the task has finished.
+Task runs never apply changes that need human validation: they propose them
+(``record["proposals"]``). The seed then ends with a message that lists the proposals. To
+apply one, the user sends its apply prompt in the chat: the agent calls the tool as the user,
+and the user confirms the change in the chat before it runs.
 """
 
 import hashlib
@@ -23,6 +22,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from uuid import uuid4
+
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.store.base import BaseStore
@@ -36,8 +36,8 @@ AITASK_CHAT_TAG = "aitask"
 
 _FINISHED_PHASES = ("Succeeded", "Failed")
 
-
-_CONFIRMATION_TAG = "confirmation-response"
+# Longest arguments of a proposal shown in the seed message.
+_MAX_ARGS_CHARS = 1000
 
 
 class TaskNotFinished(Exception):
@@ -52,10 +52,8 @@ class AITaskChat:
     uid: str
     task: dict
     record: dict
-    # Messages the conversation starts with (empty while the task waits for validation).
+    # Messages the conversation starts with.
     seed_messages: list[BaseMessage] = field(default_factory=list)
-    # The record's pendingValidation ({id, message, ...}) if the task waits for validation.
-    pending: dict | None = None
 
 
 def session_token(cookies) -> str:
@@ -72,7 +70,7 @@ def aitask_chat_id(task_uid: str, user_id: str) -> str:
 def build_seed_messages(task: dict, record: dict) -> list[BaseMessage]:
     """
     The messages a follow-up conversation starts with: the task prompt and its
-    output (or the error of a failed run).
+    output (or the error of a failed run), then the changes the task proposed, if any.
 
     They have ids so they are matched (not duplicated) when added to both
     ``messages`` and ``messages_history``.
@@ -102,21 +100,6 @@ def build_seed_messages(task: dict, record: dict) -> list[BaseMessage]:
     def seed_kwargs(created_at):
         return {AITASK_SEED_KWARG: True, "created_at": created_at, "request_metadata": request_metadata}
 
-    validation_messages: list[BaseMessage] = []
-    for validation in record.get("validations") or []:
-        validation_messages += [
-            AIMessage(
-                id=str(uuid4()),
-                content=_validation_request_text(validation.get("message") or ""),
-                additional_kwargs=seed_kwargs(validation.get("requestedAt") or start_time),
-            ),
-            HumanMessage(
-                id=str(uuid4()),
-                content=validation.get("response") or "",
-                additional_kwargs=seed_kwargs(validation.get("answeredAt") or start_time),
-            ),
-        ]
-
     return [
         HumanMessage(
             id=str(uuid4()),
@@ -127,7 +110,6 @@ def build_seed_messages(task: dict, record: dict) -> list[BaseMessage]:
                 "request_metadata": request_metadata,
             },
         ),
-        *validation_messages,
         AIMessage(
             id=str(uuid4()),
             content=output,
@@ -137,44 +119,57 @@ def build_seed_messages(task: dict, record: dict) -> list[BaseMessage]:
                 "request_metadata": request_metadata,
             },
         ),
+        *([AIMessage(
+            id=str(uuid4()),
+            content=proposals_text(record["proposals"]),
+            additional_kwargs=seed_kwargs(completion_time),
+        )] if record.get("proposals") else []),
     ]
 
 
-def _validation_request_text(message: str) -> str:
-    """
-    Readable text of a validation request for the conversation. The
-    ``<confirmation-response>`` tag is removed so the UI doesn't show a live
-    confirmation for an answered request.
-    """
-    payload = message.strip()
-    prefix, suffix = f"<{_CONFIRMATION_TAG}>", f"</{_CONFIRMATION_TAG}>"
-    if payload.startswith(prefix) and payload.endswith(suffix):
-        payload = payload[len(prefix):-len(suffix)]
-    try:
-        payload = json.dumps(json.loads(payload), indent=2)
-    except (json.JSONDecodeError, TypeError):
-        pass
-    return f"The task asked for validation before running this action:\n```json\n{payload}\n```"
+def proposal_summary(proposal: dict) -> str:
+    """One line naming a proposal: the tool and the resource it changes."""
+    preview = proposal.get("preview")
+    preview = preview if isinstance(preview, dict) else {}
+    resource = preview.get("resource") if isinstance(preview.get("resource"), dict) else {}
+    args = proposal.get("args") or {}
+    kind = resource.get("kind") or args.get("kind") or args.get("resourceKind") or ""
+    target = "/".join(
+        str(v) for v in (
+            resource.get("namespace") or args.get("namespace") or args.get("resourceNamespace"),
+            resource.get("name") or args.get("name") or args.get("resourceName"),
+        ) if v
+    )
+    action = preview.get("type") if preview.get("type") not in (None, "external") else ""
+    return " ".join(p for p in (str(proposal.get("tool") or "tool"), str(action), str(kind), target) if p)
 
 
-def _pending_validation(task: dict, record: dict) -> dict | None:
-    """The record's pending validation, if the AITask is waiting for one."""
-    task_status = task.get("status") or {}
-    if task_status.get("phase") != "Running" or not task_status.get("pendingValidation"):
-        return None
-    return record.get("pendingValidation") or None
+def proposals_text(proposals: list[dict]) -> str:
+    """The seed message that lists the changes a task proposed and how to apply them."""
+    lines = [
+        f"This task proposed {len(proposals)} change(s). Nothing was applied. To apply one, send its "
+        "apply prompt (from the report above) here: the change is shown and you confirm it before "
+        "it runs, as you.",
+        "",
+    ]
+    for i, proposal in enumerate(proposals, 1):
+        lines.append(f"{i}. {proposal_summary(proposal)}")
+        if proposal.get("args"):
+            args = json.dumps(proposal["args"])
+            if len(args) > _MAX_ARGS_CHARS:
+                args = args[:_MAX_ARGS_CHARS] + " ..."
+            lines.append(f"   Arguments: `{args}`")
+    return "\n".join(lines)
 
 
 async def resolve_aitask_chat(token: str, store: BaseStore, name: str) -> AITaskChat:
     """
     Read AITask *name* as the holder of *token* and return what its follow-up
-    conversation needs: the seed messages of a finished task, or the pending
-    validation of a task waiting for one.
+    conversation needs: the seed messages of the finished task.
 
     Raises:
         AccessDenied / NotFound / RBACError: From the Rancher access check.
-        TaskNotFinished: If the task is still running (or pending) and not waiting
-            for validation (no output to follow up on).
+        TaskNotFinished: If the task is still running or pending (no output to follow up on).
     """
     task = await accessible_resource(token, AITASK_STEVE_TYPE, NAMESPACE, name)
     phase = (task.get("status") or {}).get("phase")
@@ -184,7 +179,4 @@ async def resolve_aitask_chat(token: str, store: BaseStore, name: str) -> AITask
 
     if phase in _FINISHED_PHASES:
         return AITaskChat(name=name, uid=uid, task=task, record=record, seed_messages=build_seed_messages(task, record))
-    pending = _pending_validation(task, record)
-    if pending:
-        return AITaskChat(name=name, uid=uid, task=task, record=record, pending=pending)
     raise TaskNotFinished(f"AITask {name} has not finished yet (phase {phase or 'Pending'})")

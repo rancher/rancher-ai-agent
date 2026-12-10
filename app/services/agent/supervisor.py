@@ -108,7 +108,7 @@ class SupervisorGraph:
 
 
 # Config keys forwarded from supervisor to child so the child can access request context.
-_FORWARDED_CONFIG_KEYS = ("request_id", "request_metadata", "user_id", "aitask")
+_FORWARDED_CONFIG_KEYS = ("request_id", "request_metadata", "user_id", "aitask", "aitask_id")
 
 def create_supervisor_agent(
     llm: BaseChatModel,

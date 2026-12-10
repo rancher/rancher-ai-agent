@@ -47,15 +47,12 @@ type AITaskStatus struct {
 	// +optional
 	Result TaskResult `json:"result,omitempty"`
 
-	// PendingValidation is true while the run is paused (phase Running) waiting for the CIBA
-	// approver to approve or deny a write step (see Approval).
+	// ProposedChanges is the number of changes the run proposed. Runs never apply changes that
+	// need human validation: they propose them, and a user applies them later from the
+	// follow-up chat.
 	// +optional
-	PendingValidation bool `json:"pendingValidation,omitempty"`
-
-	// Approval is the CIBA request the approver must decide on while a write step of a CIBA task
-	// waits for validation.
-	// +optional
-	Approval *CIBARequestStatus `json:"approval,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	ProposedChanges int32 `json:"proposedChanges,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -64,7 +61,7 @@ type AITaskStatus struct {
 // +kubebuilder:printcolumn:name="Definition",type=string,JSONPath=`.spec.taskDefinitionRef`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Result",type=string,JSONPath=`.status.result`
-// +kubebuilder:printcolumn:name="Validation",type=boolean,JSONPath=`.status.pendingValidation`
+// +kubebuilder:printcolumn:name="Proposals",type=integer,JSONPath=`.status.proposedChanges`
 // +kubebuilder:printcolumn:name="Started",type=date,JSONPath=`.status.startTime`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 

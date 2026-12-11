@@ -75,3 +75,6 @@ planApproval:
   enabled: false
 log:
   level: info
+a2a:
+  enabled: false # expose Liz as an A2A (Agent2Agent) agent
+  baseUrl: "" # externally reachable URL advertised in the Agent Card; defaults to the Rancher URL

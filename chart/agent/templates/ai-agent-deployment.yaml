@@ -196,6 +196,10 @@ spec:
                 optional: true
           - name: RBAC_ENABLED
             value: "{{ .Values.aiAgent.rbac.enabled }}"
+          - name: A2A_ENABLED
+            value: "{{ .Values.a2a.enabled }}"
+          - name: A2A_BASE_URL
+            value: "{{ .Values.a2a.baseUrl }}"
           {{- if .Values.proxy.httpProxy }}
           - name: HTTP_PROXY
             value: "{{ .Values.proxy.httpProxy }}"

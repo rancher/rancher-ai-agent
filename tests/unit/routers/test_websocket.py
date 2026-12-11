@@ -100,7 +100,7 @@ async def test_websocket_endpoint(mock_dependencies):
     await websocket_endpoint(mock_ws, None, mock_llm)
 
     assert mock_ws.accepted
-    mock_dependencies["build_agent"].assert_called_once_with(llm=mock_llm, websocket=mock_ws)
+    mock_dependencies["build_agent"].assert_called_once_with(llm=mock_llm, connection=mock_ws)
     mock_dependencies["call_agent"].assert_awaited_once()
 
     call_kwargs = mock_dependencies["call_agent"].call_args.kwargs
@@ -1242,7 +1242,7 @@ class TestCloseStoppedRun:
         supervisor = SupervisorGraph(graph=MagicMock(), child_agents={"rancher": child})
         config = {"configurable": {"thread_id": "t1", "request_id": "r1"}}
 
-        with patch("app.routers.websocket._close_stopped_thread", new_callable=AsyncMock) as mock_close:
+        with patch("app.services.agent.stopped_run.close_stopped_thread", new_callable=AsyncMock) as mock_close:
             await _close_stopped_run(supervisor, config)
 
         calls = mock_close.call_args_list
@@ -1258,7 +1258,7 @@ class TestCloseStoppedRun:
         agent = MagicMock()
         config = {"configurable": {"thread_id": "t1"}}
 
-        with patch("app.routers.websocket._close_stopped_thread", new_callable=AsyncMock) as mock_close:
+        with patch("app.services.agent.stopped_run.close_stopped_thread", new_callable=AsyncMock) as mock_close:
             await _close_stopped_run(agent, config)
 
         mock_close.assert_awaited_once_with(agent, config, False)

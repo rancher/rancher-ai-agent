@@ -8,7 +8,7 @@ from fastapi.concurrency import asynccontextmanager
 from .services.agent.loader import ensure_default_ai_agent_config_crds
 from .services.memory import create_memory_manager
 from .services.llm import close_openai_ca_clients
-from .routers import agent, configuration, chat, llm, websocket, ui, oauth2
+from .routers import agent, configuration, chat, llm, websocket, ui, oauth2, a2a
 from .controllers.ai_agent_config import create_kopf_manager
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -102,6 +102,8 @@ async def lifespan(app: FastAPI):
 
     app.kopf_manager.stop()
     await app.memory_manager.destroy()
+    if getattr(app.state, "a2a_engine", None):
+        await app.state.a2a_engine.dispose()
     await close_openai_ca_clients()
     
 app = FastAPI(lifespan=lifespan)
@@ -112,6 +114,7 @@ app.include_router(configuration.router)
 app.include_router(chat.router)
 app.include_router(llm.router)
 app.include_router(oauth2.router)
+a2a.mount_a2a(app)
 
 if os.environ.get("ENABLE_TEST_UI", "").lower() == "true":
     app.include_router(ui.router)

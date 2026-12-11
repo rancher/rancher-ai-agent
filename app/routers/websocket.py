@@ -25,6 +25,18 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
 from ..services.auth import get_user_id_from_token
+from ..services.agent.stopped_run import (
+    patch_tool_result as _patch_tool_result,
+    close_stopped_thread as _close_stopped_thread,
+    close_stopped_run as _close_stopped_run,
+    STOPPED_PLANNER_STATE as _STOPPED_PLANNER_STATE,
+)
+from ..services.agent.streaming import (
+    should_stream_text as _should_stream_text,
+    extract_streaming_text as _extract_streaming_text,
+    extract_interrupt_value as _extract_interrupt_value,
+    extract_text_from_chunk_content as _extract_text_from_chunk_content,
+)
 from ..constants import (
     CONTEXT_PARAMETERS_SUFFIX,
     STOP_TAG,
@@ -89,7 +101,7 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str = None, llm: B
     logging.debug("ws/messages connection opened")
     
     try:
-        agent, agents_metadata =  await build_agent(llm=llm, websocket=websocket) 
+        agent, agents_metadata =  await build_agent(llm=llm, connection=websocket) 
     except NoAgentAvailableError as e:
         logging.error(f"Error creating agent: {e}")
         await websocket.send_text(f'<chat-error>{json.dumps({"message": str(e)})}</chat-error>')
@@ -229,98 +241,6 @@ async def _handle_single_agent_oauth(
         logging.error(f"OAuth2 authentication failed")
         await websocket.send_text(f'<auth-error>{json.dumps({"message": str(e)})}</auth-error>')
         return agent
-
-
-async def _patch_tool_result(agent: CompiledStateGraph, config: dict, error_message: str) -> None:
-    """
-    Inject a ToolMessage into the graph state so that a pending tool_use has a
-    matching tool_result. This prevents validation errors from the LLM on the
-    next invocation when a tool call was interrupted (e.g. by an OAuth2 failure).
-    """
-    state = await agent.aget_state(config=config)
-    if not state or not state.values.get("messages"):
-        return
-    last_msg = state.values["messages"][-1]
-    tool_calls = getattr(last_msg, "tool_calls", None)
-    if not tool_calls:
-        return
-    # Add a ToolMessage for each pending tool call
-    tool_messages = [
-        ToolMessage(content=error_message, tool_call_id=tc["id"], status="error")
-        for tc in tool_calls
-    ]
-    await agent.aupdate_state(config=config, values={"messages": tool_messages})
-
-
-# Planner state reset when a run is stopped, so stale subtasks are not resumed or
-# mistaken for a subtask waiting for the user's answer on the next turn.
-_STOPPED_PLANNER_STATE = {
-    "subtasks": [],
-    "results": [],
-    "awaiting_input": False,
-    "cancelled": False,
-    "retry": False,
-    "feedback": [],
-}
-
-
-async def _close_stopped_thread(agent: CompiledStateGraph, config: dict, force: bool = False) -> None:
-    """
-    Close a stopped turn in the LLM-facing ``messages`` of a thread.
-
-    Cancelling a run can leave a pending tool call or a request with no reply. Both
-    are sent back to the LLM on the next turn, which would then resume the abandoned
-    request together with the new one. This patches any pending tool call and appends
-    an AIMessage stating the request was stopped. Planner keys present in the state
-    are reset too. Threads whose last message is already a final reply are untouched,
-    unless ``force`` is set (e.g. a plan waiting for the user's answer to a question).
-    """
-    await _patch_tool_result(agent, config, STOP_CANCEL_REPLY)
-
-    state = await agent.aget_state(config=config)
-    if not state or not state.values.get("messages"):
-        return
-    last_msg = state.values["messages"][-1]
-    if not force and isinstance(last_msg, AIMessage) and not last_msg.tool_calls:
-        return
-
-    values = {
-        key: value for key, value in _STOPPED_PLANNER_STATE.items() if key in state.values
-    }
-    values["messages"] = [
-        AIMessage(
-            content=STOP_CONTEXT_REPLY,
-            id=str(uuid.uuid4()),
-            additional_kwargs={"stopped": True, "created_at": datetime.now().isoformat()},
-        )
-    ]
-    await agent.aupdate_state(config=config, values=values)
-
-
-async def _close_stopped_run(agent: CompiledStateGraph | SupervisorGraph, config: dict, force: bool = False) -> None:
-    """
-    Close a stopped run in the target thread and in the threads of its child agents.
-
-    The in-flight tool call of a supervisor or planner run lives in the child agent's
-    own thread, namespaced as ``<thread_id>::child::<agent>`` by the supervisor and
-    ``<thread_id>::planner::<agent>`` by the planner, so those are closed as well.
-    ``force`` is passed to ``_close_stopped_thread``.
-    """
-    await _close_stopped_thread(agent, config, force)
-
-    if not isinstance(agent, SupervisorGraph):
-        return
-
-    thread_id = config["configurable"]["thread_id"]
-    for name, child in agent.child_agents.items():
-        if not child or not child.agent:
-            continue
-        for namespace in ("child", "planner"):
-            child_config = {
-                **config,
-                "configurable": {**config["configurable"], "thread_id": f"{thread_id}::{namespace}::{name}"},
-            }
-            await _close_stopped_thread(child.agent, child_config, force)
 
 
 async def _send_stopped_plan_event(agent: CompiledStateGraph | SupervisorGraph, config: dict, websocket: WebSocket) -> None:
@@ -568,110 +488,6 @@ async def _stream_agent_events(
             if interrupt_value := _extract_interrupt_value(stream):
                 await websocket.send_text(interrupt_value)
 
-
-def _should_stream_text(stream: dict) -> bool:
-    """
-    Determines whether a chat model stream event should be forwarded to the WebSocket.
-
-    Returns False when:
-    - The event is tagged ``no-stream``: used by internal LLM calls (e.g. UI-tools
-      selection) that should never surface as visible text to the user.
-    - The event metadata marks it as coming from the summarization middleware
-      (``lc_source == "summarization"``): the SummarizationMiddleware compresses old
-      messages in the background and its LLM output is not part of the conversation.
-    """
-    # Internal calls tagged explicitly as non-streamable
-    if "no-stream" in stream.get("tags", []):
-        return False
-
-    # Background summarization calls from SummarizationMiddleware
-    if stream.get("metadata", {}).get("lc_source") == "summarization":
-        return False
-
-    return True
-
-
-def _extract_streaming_text(stream: dict) -> str | None:
-    """
-    Extracts text content from a chat model stream event.
-        
-    Args:
-        stream: The stream event dictionary from astream_events.
-        
-    Returns:
-        The extracted text content, or None if not applicable.
-    """
-
-    
-    chunk = stream.get("data", {}).get("chunk")
-    if not chunk or not chunk.content:
-        return None
-    
-    return _extract_text_from_chunk_content(chunk.content)
-
-def _extract_interrupt_value(stream: dict) -> str | None:
-    """
-    Extracts the interrupt value from a chain stream event.
-    
-    LangGraph sends interrupt signals through on_chain_stream events with a specific
-    structure: data.chunk is a tuple like ("updates", {"__interrupt__": [Interrupt(...)]})
-    
-    Args:
-        stream: The stream event dictionary from astream_events.
-        
-    Returns:
-        The interrupt value string if present, None otherwise.
-    """
-    data = stream.get("data")
-    if not isinstance(data, dict):
-        return None
-    
-    chunk = data.get("chunk")
-    if not isinstance(chunk, (list, tuple)) or len(chunk) < 2:
-        return None
-    
-    if chunk[0] != "updates":
-        return None
-    
-    updates = chunk[1]
-    if not isinstance(updates, dict):
-        return None
-    
-    interrupts = updates.get("__interrupt__", [])
-    if not interrupts:
-        return None
-    
-    value = interrupts[0].value
-    if value is None:
-        return None
-    if isinstance(value, dict):
-        return value.get("message") or json.dumps(value)
-    if isinstance(value, str):
-        return value or None
-    return json.dumps(value)
-    
-def _extract_text_from_chunk_content(chunk_content: Any) -> str:
-    """
-    Extracts the text content from a chunk received from the LLM.
-
-    This function handles different formats that LLMs might return:
-    1. A list of dictionaries, where each dictionary contains a 'text' key.
-       This is common for models like Gemini that might structure their output.
-    2. A single dictionary with a 'text' key.
-    3. A simple string or other direct content.
-
-    Args:
-        chunk_content: The content field from an LLM chunk.
-
-    Returns:
-        str: The extracted text content, or an empty string if no text is found.
-    """
-    if isinstance(chunk_content, list):
-        return "".join([item.get("text", "") for item in chunk_content if isinstance(item, dict)])
-    elif isinstance(chunk_content, dict) and "text" in chunk_content:
-        return chunk_content["text"]
-    
-    return str(chunk_content) if chunk_content is not None else ""
 
 def _parse_websocket_request(request: str) -> WebSocketRequest:
     """

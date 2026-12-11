@@ -121,6 +121,21 @@ graph TD
 
 See the [Quick Start guide](https://documentation.suse.com/cloudnative/rancher-ai/1.1.0/en/quick-start.html) for installation instructions.
 
+## A2A (Agent2Agent) endpoint
+
+Liz can be called by other agents over the [A2A protocol](https://a2a-protocol.org). It is off by default; set `A2A_ENABLED=true` to enable it.
+
+| Setting | Purpose |
+|---------|---------|
+| `A2A_ENABLED` | Mounts the A2A routes when `true`. Helm: `a2a.enabled`. |
+| `A2A_BASE_URL` | Externally reachable URL advertised in the Agent Card (falls back to `RANCHER_URL`). Helm: `a2a.baseUrl`. |
+
+* The public Agent Card is at `/.well-known/agent-card.json`. It needs no credentials and doesn't reveal which agents are configured: it has a single generic "Rancher assistant" skill.
+* JSON-RPC is served at `/v1/api/a2a` and needs `Authorization: Bearer <Rancher token>` (or the `R_SESS` cookie). The token is checked against Rancher, and agent access follows the same RBAC rules as the chat.
+* `GetExtendedAgentCard` (authenticated) returns the card with one skill per agent the caller may use, following the same RBAC rules as the chat.
+* A2A `contextId` is the chat thread ID. A turn that needs confirmation ends in `input-required`; the caller's next message on the task answers it. Agents that need OAuth2 sign-in end in `auth-required`, which has to be completed in the Rancher UI.
+* A2A tasks are stored with the chat history: in PostgreSQL when `storage.enabled` is `true` (using `storage.connectionString`, which must be a `postgresql://` URL), otherwise in memory, where they are lost on restart.
+
 ## Chat History
 The AI Assistant maintains persistent chat history with REST API endpoints for accessing and managing conversations:
 - `GET /api/chats` - List all chat sessions

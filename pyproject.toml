@@ -25,6 +25,8 @@ dependencies = [
     "psycopg[binary,pool]==3.3.10",
     "kopf==1.45.2",
     "authlib==1.9.11",
+    "a2a-sdk[fastapi]==1.4.1",
+    "sqlalchemy[asyncio]==2.1.9",
 ]
 
 [dependency-groups]

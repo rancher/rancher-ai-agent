@@ -116,3 +116,52 @@ async def test_build_agent_only_builds_accessible_agents(
     assert built_names == {"rancher", "fleet"}
     loaded_for = {call.args[0].name for call in mock_load_tools.call_args_list}
     assert "security" not in loaded_for
+
+
+# ---------------------------------------------------------------------------
+# HTTP requests (non-websocket transports, e.g. A2A)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_load_agents_for_user_accepts_http_request():
+    request = _http_request("R_SESS=http-token")
+    accessible = AsyncMock(return_value=[_agent("rancher")])
+    with patch("app.services.agent.factory.rbac_enabled", return_value=True), \
+         patch("app.services.agent.factory.accessible_agent_configs", accessible), \
+         patch.dict("os.environ", {}, clear=False) as env:
+        env.pop("RANCHER_API_TOKEN", None)
+        result = await _load_agents_for_user(request)
+
+    accessible.assert_awaited_once_with("http-token")
+    assert [a.name for a in result] == ["rancher"]
+
+
+@pytest.mark.asyncio
+@patch("app.services.agent.factory.create_child_agent")
+@patch("app.services.agent.factory._load_mcp_tools")
+async def test_build_agent_accepts_http_request(mock_load_tools, mock_create_child):
+    mock_load_tools.return_value = [MagicMock()]
+    mock_create_child.return_value = MagicMock()
+
+    with patch("app.services.agent.factory.rbac_enabled", return_value=True), \
+         patch("app.services.agent.factory.accessible_agent_configs",
+               AsyncMock(return_value=[_agent("rancher")])):
+        _, agents_metadata = await build_agent(MagicMock(), _http_request())
+
+    assert agents_metadata == [{"name": "rancher", "status": "active"}]
+
+
+def _http_request(cookie: str = "R_SESS=token"):
+    from fastapi import FastAPI
+    from starlette.requests import Request
+
+    app = FastAPI()
+    app.memory_manager = MagicMock()
+    app.memory_manager.get_checkpointer.return_value = MagicMock()
+    scope = {
+        "type": "http",
+        "app": app,
+        "headers": [(b"cookie", cookie.encode())],
+    }
+    return Request(scope)

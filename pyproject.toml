@@ -10,7 +10,7 @@ dependencies = [
     "langchain-google-genai==4.5.4",
     "fastapi[standard]==0.165.2",
     "langchain-ollama==1.2.0",
-    "langchain-openai==1.8.7",
+    "langchain-openai==1.8.8",
     "langchain-text-splitters==1.2.0",
     "langchain-community==0.4.2",
     "langfuse==5.3.0",

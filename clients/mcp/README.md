@@ -28,6 +28,8 @@ It connects to the WebSocket the UI uses, through the Rancher API proxy, and log
 | `RANCHER_TOKEN` | Rancher API token. |
 | `INSECURE_SKIP_TLS` | `true` skips TLS verification (development only). For a private CA, add it to the system trust store or set `SSL_CERT_FILE`. |
 | `LIZ_MCP_RAW` | Optional file path; every raw WebSocket frame is appended to it, for debugging. |
+| `LIZ_MCP_TIMEOUT` | Longest wait for one Liz turn, in seconds (default 300). After it, the partial answer is returned as a tool error, so the client knows it is incomplete. |
+| `LIZ_MCP_PROGRESS_FILE` | Optional file path; progress lines (which agent Liz asked, which resources it read, "still working") are appended to it. Useful with clients that do not show MCP progress notifications: `tail -f` the file. |
 
 ## Configure a client
 
@@ -88,3 +90,4 @@ Liz wants to set spec/replicas of demo/web to 3. Apply it? (yes/no)
 - liz-mcp cannot complete an OAuth2 login. Agents that need one are marked in `list_liz_agents`.
 - With the default `in-memory` chat storage, a pending confirmation is lost when the agent pod restarts. Send the request again.
 - Each tool call opens a new WebSocket connection and reconnects to the chat by `chat_id`.
+- Progress: when the client sends a `progressToken`, liz-mcp sends `notifications/progress` while Liz works. Not every client sends one, which is why `LIZ_MCP_PROGRESS_FILE` exists.

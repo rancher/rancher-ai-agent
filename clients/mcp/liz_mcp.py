@@ -13,6 +13,9 @@ Environment:
   RANCHER_URL         https://rancher.example.com
   RANCHER_TOKEN       Rancher API token of a user with the "Liz (Rancher AI Assistant) User" global role
   INSECURE_SKIP_TLS   "true" to skip TLS verification (lab use only)
+  LIZ_MCP_TIMEOUT     seconds to wait for one Liz turn before returning the partial answer (default 300)
+  LIZ_MCP_PROGRESS_FILE  optional file path; progress lines are appended to it (for clients that do not
+                      show MCP progress notifications: watch it with tail -f)
   LIZ_MCP_RAW         optional file path; every raw WebSocket frame is appended to it
 
 Tools:
@@ -24,15 +27,20 @@ import json
 import os
 import re
 import ssl
+import inspect
 import sys
+import time
 
 PROXY_PATH = "/api/v1/namespaces/cattle-ai-agent-system/services/http:rancher-ai-agent:80/proxy/v1/ws/messages"
-SERVER_INFO = {"name": "liz-mcp", "version": "0.2.0"}
+SERVER_INFO = {"name": "liz-mcp", "version": "0.3.0"}
 PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 # The planner closes and reopens <message> between subtasks; wait this long after a
 # </message> for more output before treating the turn as finished.
 END_GRACE_SECONDS = 3
-RECV_TIMEOUT_SECONDS = 600
+# Longest wait for one Liz turn. Liz streams while it works, so this is a total deadline,
+# not an idle timeout; after it, the partial answer is returned. Override with LIZ_MCP_TIMEOUT.
+TURN_TIMEOUT_SECONDS = 300
+PROGRESS_EVERY_SECONDS = 15
 
 ERROR_TAGS = ("error", "chat-error", "auth-error")
 
@@ -70,8 +78,11 @@ def connect(chat_id: str | None = None):
             ssl_ctx.check_hostname = False
             ssl_ctx.verify_mode = ssl.CERT_NONE
     try:
-        conn = ws_connect(ws_url(url, chat_id), additional_headers={"Cookie": f"R_SESS={token}"},
-                          ssl=ssl_ctx, open_timeout=30, max_size=None)
+        kwargs = {"additional_headers": {"Cookie": f"R_SESS={token}"}, "ssl": ssl_ctx,
+                  "open_timeout": 30, "max_size": None}
+        if "legacy" in inspect.signature(ws_connect).parameters:
+            kwargs["legacy"] = True  # websockets >= 17: plain connection object, closed by the caller
+        conn = ws_connect(ws_url(url, chat_id), **kwargs)
         first = conn.recv(timeout=60)
     except InvalidStatus as e:
         code = e.response.status_code
@@ -103,29 +114,77 @@ def _error_text(body: str) -> str:
         return body.strip()
 
 
-def read_turn(conn) -> str:
-    """Read frames until Liz has finished the turn."""
+def _turn_timeout() -> float:
+    try:
+        return float(os.environ.get("LIZ_MCP_TIMEOUT", TURN_TIMEOUT_SECONDS))
+    except ValueError:
+        return TURN_TIMEOUT_SECONDS
+
+
+def _progress_events(frame: str) -> list[str]:
+    """Short, human-readable progress lines for the interesting parts of a frame."""
+    events = []
+    for body in _tag_bodies(frame, ["processing-subagent-start"]):
+        try:
+            events.append(f"Liz: asking its {json.loads(body).get('name', '?')} agent")
+        except ValueError:
+            pass
+    for body in _tag_bodies(frame, ["mcp-response"]):
+        try:
+            items = json.loads(body)
+            items = items if isinstance(items, list) else [items]
+            names = [f"{i.get('kind', '?')} {i.get('name', '')}".strip() for i in items if isinstance(i, dict)][:3]
+            events.append("Liz: read " + (", ".join(names) if names else "tool results") +
+                          (f" (+{len(items) - 3} more)" if len(items) > 3 else ""))
+        except ValueError:
+            events.append("Liz: read tool results")
+    if "<confirmation-response>" in frame:
+        events.append("Liz: waiting for confirmation")
+    return events
+
+
+def read_turn(conn, notify=None) -> tuple[str, bool]:
+    """Read frames until Liz has finished the turn or the deadline passes.
+
+    Returns (stream, finished). ``notify(message)`` is called with progress updates.
+    """
     from websockets.exceptions import ConnectionClosed
 
-    buf, timeout = "", RECV_TIMEOUT_SECONDS
+    notify = notify or (lambda _msg: None)
+    start = time.monotonic()
+    deadline = start + _turn_timeout()
+    last_note = last_frame = start
+    buf, grace = "", False
     while True:
+        now = time.monotonic()
+        if now >= deadline:
+            return buf, False
+        wait = min(END_GRACE_SECONDS if grace else deadline - now, max(0.1, last_note + PROGRESS_EVERY_SECONDS - now))
         try:
-            frame = conn.recv(timeout=timeout)
+            frame = conn.recv(timeout=wait)
         except TimeoutError:
-            if timeout == END_GRACE_SECONDS:
-                return buf
-            raise LizError(f"no answer from Liz after {RECV_TIMEOUT_SECONDS} s")
+            now = time.monotonic()
+            if grace and now - last_frame >= END_GRACE_SECONDS:
+                return buf, True
+            if now - last_note >= PROGRESS_EVERY_SECONDS:
+                notify(f"Liz: still working ({int(now - start)} s)")
+                last_note = now
+            continue
         except ConnectionClosed:
-            return buf
+            return buf, True
+        last_frame = time.monotonic()
         _raw(frame)
         buf += frame
+        for event in _progress_events(frame):
+            notify(event)
+            last_note = time.monotonic()
         tail = buf.rstrip()
         if tail.endswith("</message>"):
-            timeout = END_GRACE_SECONDS  # the planner may open another message
+            grace = True  # the planner may open another message
         elif re.search(r"</(?:chat-error|auth-error)>$", tail):
-            return buf
+            return buf, True
         else:
-            timeout = RECV_TIMEOUT_SECONDS
+            grace = False
 
 
 def summarize_confirmation(body: str) -> str:
@@ -195,7 +254,7 @@ def parse_turn(buf: str) -> dict:
             "plan": summarize_plan(json.dumps(last_plan)) if last_plan and not pending else None}
 
 
-def format_result(chat_id: str, turn: dict) -> str:
+def format_result(chat_id: str, turn: dict, finished: bool = True) -> str:
     out = f"chat_id: {chat_id}\n\n"
     if turn["agents"]:
         out += f"(answered by Liz agent: {', '.join(turn['agents'])})\n\n"
@@ -212,13 +271,17 @@ def format_result(chat_id: str, turn: dict) -> str:
         out += ("\n\nLiz is waiting for approval of this plan:\n" + p["summary"] +
                 "\nShow the user this plan. After the user decides, call confirm_liz with this chat_id "
                 "(approve=true, approve=false, or feedback to change the plan).")
-    elif p and p["kind"] == "question":
+    if not finished:
+        out += (f"\n\nLiz did not finish within {int(_turn_timeout())} s, so the text above is partial. "
+                "Tell the user. To try again, ask a narrower question (name the cluster and namespace), "
+                "or set LIZ_MCP_TIMEOUT for a longer wait.")
+    if p and p["kind"] == "question":
         out += ("\n\nLiz's plan is paused on a question to the user (see above):\n" + p["summary"] +
                 "\nAsk the user, then send the answer with ask_liz and this chat_id.")
     return out
 
 
-def talk(prompt: str, chat_id: str | None = None, agent: str = "", connect_fn=connect) -> tuple[str, bool]:
+def talk(prompt: str, chat_id: str | None = None, agent: str = "", connect_fn=connect, notify=None) -> tuple[str, bool]:
     conn, meta = connect_fn(chat_id)
     try:
         chat_id = meta.get("chatId", chat_id)
@@ -226,13 +289,14 @@ def talk(prompt: str, chat_id: str | None = None, agent: str = "", connect_fn=co
         if agent:
             req["agent"] = agent
         conn.send(json.dumps(req))
-        turn = parse_turn(read_turn(conn))
+        stream, finished = read_turn(conn, notify)
+        turn = parse_turn(stream)
     finally:
         conn.close()
-    return format_result(chat_id, turn), bool(turn["errors"])
+    return format_result(chat_id, turn, finished), bool(turn["errors"]) or not finished
 
 
-def tool_list_agents(args, connect_fn=connect):
+def tool_list_agents(args, connect_fn=connect, notify=None):
     conn, meta = connect_fn(None)
     conn.close()
     rows = []
@@ -244,18 +308,18 @@ def tool_list_agents(args, connect_fn=connect):
     return "\n".join(rows) or "No Liz agents are available to this user.", False
 
 
-def tool_ask(args, connect_fn=connect):
+def tool_ask(args, connect_fn=connect, notify=None):
     if not args.get("prompt"):
         raise LizError("prompt is required")
-    return talk(args["prompt"], args.get("chat_id") or None, args.get("agent") or "", connect_fn)
+    return talk(args["prompt"], args.get("chat_id") or None, args.get("agent") or "", connect_fn, notify)
 
 
-def tool_confirm(args, connect_fn=connect):
+def tool_confirm(args, connect_fn=connect, notify=None):
     if not args.get("chat_id"):
         raise LizError("chat_id is required")
     feedback = (args.get("feedback") or "").strip()
     answer = feedback if feedback else ("yes" if args.get("approve") else "no")
-    return talk(answer, args["chat_id"], "", connect_fn)
+    return talk(answer, args["chat_id"], "", connect_fn, notify)
 
 
 TOOLS = {
@@ -281,7 +345,12 @@ TOOLS = {
 }
 
 
-def handle(req: dict, connect_fn=connect) -> dict | None:
+def _write(msg: dict) -> None:
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def handle(req: dict, connect_fn=connect, emit=_write) -> dict | None:
     """Handle one JSON-RPC message. Returns the response, or None for notifications."""
     method, rid, params = req.get("method"), req.get("id"), req.get("params") or {}
     if rid is None:
@@ -298,8 +367,23 @@ def handle(req: dict, connect_fn=connect) -> dict | None:
         if name not in TOOLS:
             resp["error"] = {"code": -32602, "message": f"unknown tool {name}"}
             return resp
+        token = (params.get("_meta") or {}).get("progressToken")
+        count = [0]
+
+        def notify(message):
+            path = os.environ.get("LIZ_MCP_PROGRESS_FILE")
+            if path:
+                with open(path, "a") as f:
+                    f.write(f"{time.strftime('%H:%M:%S')} {message}\n")
+            # MCP progress notifications; only sent when the client asked for them
+            if token is None:
+                return
+            count[0] += 1
+            emit({"jsonrpc": "2.0", "method": "notifications/progress",
+                  "params": {"progressToken": token, "progress": count[0], "message": message}})
+
         try:
-            text, is_error = TOOLS[name][0](params.get("arguments") or {}, connect_fn)
+            text, is_error = TOOLS[name][0](params.get("arguments") or {}, connect_fn, notify)
         except LizError as e:
             text, is_error = str(e), True
         except Exception as e:  # report, do not crash the server
@@ -319,14 +403,11 @@ def main() -> None:
         try:
             req = json.loads(line)
         except ValueError:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None,
-                                         "error": {"code": -32700, "message": "parse error"}}) + "\n")
-            sys.stdout.flush()
+            _write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
             continue
         resp = handle(req)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            _write(resp)
 
 
 if __name__ == "__main__":

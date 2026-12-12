@@ -25,13 +25,16 @@ PLAN_APPROVAL = json.dumps({
 class FakeConn:
     """Stands in for a websockets sync connection: replays frames, then times out."""
 
-    def __init__(self, frames):
+    def __init__(self, frames, idle=None):
         self.frames = list(frames)
         self.sent = []
         self.closed = False
+        self.idle = idle  # optional callback run when there are no frames left (to move a fake clock)
 
     def recv(self, timeout=None):
         if not self.frames:
+            if self.idle:
+                self.idle(timeout)
             raise TimeoutError()
         return self.frames.pop(0)
 
@@ -42,11 +45,11 @@ class FakeConn:
         self.closed = True
 
 
-def fake_connect(frames, meta=None):
+def fake_connect(frames, meta=None, idle=None):
     conns = []
 
     def _connect(chat_id=None):
-        conn = FakeConn(frames)
+        conn = FakeConn(frames, idle)
         conns.append((chat_id, conn))
         return conn, meta if meta is not None else {"chatId": chat_id or "chat-1", "agents": []}
 
@@ -108,21 +111,84 @@ def test_parse_turn_errors():
     assert turn["errors"] == ["boom"]
 
 
-def test_read_turn_continues_across_planner_messages():
-    conn = FakeConn(["<message>", "step one", "</message>", "<message>", "step two", "</message>"])
-    assert liz_mcp.read_turn(conn) == "<message>step one</message><message>step two</message>"
+@pytest.fixture(autouse=True)
+def no_grace_wait(monkeypatch):
+    # end-of-turn grace period is real time; tests do not need to wait for it
+    monkeypatch.setattr(liz_mcp, "END_GRACE_SECONDS", 0)
 
 
-def test_read_turn_stops_on_chat_error():
-    conn = FakeConn(['<chat-error>{"message": "no agent"}</chat-error>', "never read"])
-    assert liz_mcp.read_turn(conn).endswith("</chat-error>")
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds or 0.1
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = FakeClock()
+    monkeypatch.setattr(liz_mcp.time, "monotonic", c.monotonic)
+    return c
+
+
+def test_read_turn_continues_across_planner_messages(clock):
+    conn = FakeConn(["<message>", "step one", "</message>", "<message>", "step two", "</message>"], clock.advance)
+    assert liz_mcp.read_turn(conn) == ("<message>step one</message><message>step two</message>", True)
+
+
+def test_read_turn_stops_on_chat_error(clock):
+    conn = FakeConn(['<chat-error>{"message": "no agent"}</chat-error>', "never read"], clock.advance)
+    stream, finished = liz_mcp.read_turn(conn)
+    assert stream.endswith("</chat-error>") and finished
     assert conn.frames == ["never read"]
 
 
-def test_read_turn_times_out_without_answer(monkeypatch):
-    monkeypatch.setattr(liz_mcp, "RECV_TIMEOUT_SECONDS", 1)
-    with pytest.raises(liz_mcp.LizError):
-        liz_mcp.read_turn(FakeConn(["<message>", "partial"]))
+def test_read_turn_returns_partial_answer_at_deadline(clock, monkeypatch):
+    monkeypatch.setenv("LIZ_MCP_TIMEOUT", "60")
+    notes = []
+    stream, finished = liz_mcp.read_turn(FakeConn(["<message>", "partial"], clock.advance), notes.append)
+    assert (stream, finished) == ("<message>partial", False)
+    assert any("still working" in n for n in notes)
+
+
+def test_read_turn_reports_progress(clock):
+    frames = ['<message><processing-subagent-start>{"name": "provisioning"}</processing-subagent-start>',
+              '<mcp-response>[{"kind": "Cluster", "name": "altra-runai"}]</mcp-response>', "done", "</message>"]
+    notes = []
+    liz_mcp.read_turn(FakeConn(frames, clock.advance), notes.append)
+    assert notes[:2] == ["Liz: asking its provisioning agent", "Liz: read Cluster altra-runai"]
+
+
+def test_partial_result_is_an_error_with_explanation(clock, monkeypatch):
+    monkeypatch.setenv("LIZ_MCP_TIMEOUT", "30")
+    connect, _ = fake_connect(["<message>", "half an answer"], idle=clock.advance)
+    text, is_error = liz_mcp.tool_ask({"prompt": "slow"}, connect)
+    assert is_error
+    assert "half an answer" in text and "did not finish within 30 s" in text
+
+
+def test_progress_notifications_need_a_token():
+    sent = []
+
+    def connect(chat_id=None):
+        conn = FakeConn(['<message><processing-subagent-start>{"name": "rancher"}</processing-subagent-start>ok</message>'])
+        return conn, {"chatId": "c"}
+
+    call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "ask_liz", "arguments": {"prompt": "hi"}, "_meta": {"progressToken": "t1"}}}
+    resp = liz_mcp.handle(call, connect, sent.append)
+    assert resp["result"]["isError"] is False
+    assert sent[0]["method"] == "notifications/progress"
+    assert sent[0]["params"]["progressToken"] == "t1"
+    assert sent[0]["params"]["message"] == "Liz: asking its rancher agent"
+    del call["params"]["_meta"]
+    sent.clear()
+    liz_mcp.handle(call, connect, sent.append)
+    assert sent == []
 
 
 def test_ask_sends_prompt_and_agent():
@@ -180,3 +246,15 @@ def test_handle_tool_errors_are_reported():
     assert "HTTP 401" in resp["result"]["content"][0]["text"]
     bad = liz_mcp.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "nope"}})
     assert bad["error"]["code"] == -32602
+
+
+def test_progress_file(tmp_path, monkeypatch):
+    log = tmp_path / "progress.log"
+    monkeypatch.setenv("LIZ_MCP_PROGRESS_FILE", str(log))
+
+    def connect(chat_id=None):
+        return FakeConn(['<message><processing-subagent-start>{"name": "fleet"}</processing-subagent-start>ok</message>']), {}
+
+    liz_mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "ask_liz", "arguments": {"prompt": "hi"}}}, connect, lambda m: None)
+    assert "Liz: asking its fleet agent" in log.read_text()

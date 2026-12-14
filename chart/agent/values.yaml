@@ -17,7 +17,7 @@ mcp:
     pullPolicy: IfNotPresent
   toolboxImage:
     repository: rancher/mirrored-bci-init
-    tag: 16.0
+    tag: 16
 
 ollamaLlmModel: ""
 geminiLlmModel: ""

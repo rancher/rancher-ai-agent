@@ -16,7 +16,7 @@ mcp:
     tag: v1.2.0
     pullPolicy: IfNotPresent
   toolboxImage:
-    repository: registry.suse.com/bci/bci-init
+    repository: rancher/mirrored-bci-init
     tag: 16.0
 
 ollamaLlmModel: ""

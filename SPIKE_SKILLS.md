@@ -1,0 +1,196 @@
+# SPIKE: Agent Skills (`SKILL.md`) support
+
+## TL;DR
+
+| Topic | Recommendation |
+|---|---|
+| How | A new `AIAgentSkill` CRD referenced from `AIAgentConfig`, plus a small `SkillsMiddleware`. The middleware adds the skill catalog (name + description) to the system prompt and gives the agent a `load_skill` tool, so the full content is only read when needed (*progressive disclosure*). |
+| MCP required? | **No, MCP becomes optional.** An agent needs an MCP server **or** at least one skill. A skills-only agent can explain, guide and write YAML, but can't act on the cluster. That's a valid use case (runbooks, policies, how-tos). |
+| MCP as the only entry point? | **No.** Skills are owned by the agent runtime, not by MCP servers. See [Alternative](#alternative-not-proposed-skills-served-by-mcp). |
+| Per-agent and supervisor skills? | **Child agents: yes** (main use case). **Supervisor/planner: yes, but only orchestration skills** that refer to *agents*, not tools. The supervisor also sees child skill names/descriptions for routing, but never loads a child's skill body. |
+
+---
+
+## Background
+
+A skill is a `SKILL.md` (YAML frontmatter + Markdown instructions):
+
+```markdown
+---
+name: troubleshoot-crashloop
+description: Diagnose pods in CrashLoopBackOff. Use when a user reports a crashing or restarting pod.
+---
+# Troubleshooting CrashLoopBackOff
+1. Fetch the pod with `getResource` and check `lastState.terminated.reason`.
+2. If `OOMKilled` → compare limits with actual usage ...
+```
+
+Only `name` + `description` stay in context (~50–100 tokens per skill). The model reads the body only when a request matches.
+
+**Skills are knowledge, tools are capabilities.** A skill tells the model *how* and *when* to use tools; it doesn't add abilities. That's why MCP can become optional.
+
+Relevant facts about the current code and libraries:
+
+- The supervisor only sees each child's `description`; its "tools" are the child agents.
+- Human validation is enforced in middleware, so a skill can't bypass it.
+- `langchain` has **no built-in skills middleware**. `deepagents` has one, but it depends on deepagents' virtual filesystem; not worth the dependency.
+
+---
+
+## Design
+
+### 1. `AIAgentSkill` CRD
+
+```yaml
+apiVersion: ai.cattle.io/v1alpha1
+kind: AIAgentSkill
+metadata:
+  name: troubleshoot-crashloop
+  namespace: cattle-ai-agent-system
+spec:
+  enabled: true
+  scope: agent            # agent | supervisor
+  content: |              # full SKILL.md, including frontmatter
+    ---
+    name: troubleshoot-crashloop
+    description: ...
+    ---
+    # Troubleshooting CrashLoopBackOff
+    ...
+status:
+  conditions: [...]       # Valid / Invalid (frontmatter errors, unknown tools, …)
+```
+
+In `AIAgentConfig`:
+
+```go
+// Skills lists AIAgentSkill names available to this agent.
+// +optional
+Skills []string `json:"skills,omitempty"`
+```
+
+A CRD (instead of a ConfigMap or inlining into `AIAgentConfig`) gives validation, status, UI listing, standard RBAC, and lets several agents **reuse** a skill. Built-in skills can be shipped in the Helm chart, like built-in agents.
+
+### 2. `SkillsMiddleware`
+
+Class-based `AgentMiddleware` in `app/services/agent/middleware/skills.py`:
+
+- **`wrap_model_call`**: adds `## Available skills` (`- name: description` per skill) and the instruction *"When a request matches a skill, call `load_skill` before acting and follow it."*
+- **`load_skill(name)`**: returns the skill body.
+- **State `loaded_skills: list[str]`**: for the UI and to avoid reloading. Middleware state channels are LastValue, so read and merge the full value in every hook.
+- **UI event** when a skill is loaded (like `_dispatch_subagent_event`): "Using skill: *troubleshoot-crashloop*".
+- **Summarization** may drop loaded skill content; the catalog stays in the system prompt so the model can reload it.
+
+Placed after `MessagesHistoryMiddleware`, before summarization, and only added when the agent has skills (no cost otherwise).
+
+**Extra files (`references/`, `assets/`, `scripts/`) are not supported**: a skill is a single `SKILL.md`. Imported skills that rely on them must be inlined.
+
+### 3. MCP becomes optional
+
+In `factory.build_agent` / `_build_child_agents`:
+
+- No `mcpURL`, has skills → skip `_load_mcp_tools`; build a **skills-only agent** with a different prompt suffix (`CHILD_TOOL_USE_INSTRUCTIONS` doesn't apply).
+- No `mcpURL`, no skills → status `Invalid: agent needs an MCP server or at least one skill`.
+- `mcpURL` set → unchanged.
+
+**Example: a "Cluster Requests" helpdesk agent.** The platform team keeps answering the same questions: how to get a new cluster, which sizes exist, who approves. That's internal process, not cluster state, so MCP tools can't help. They write one skill:
+
+```markdown
+---
+name: request-new-cluster
+description: How to request a new downstream cluster. Use when a user asks for a new cluster or asks about cluster sizes or approvals.
+---
+1. Open a ticket in Jira project PLAT using the "New cluster" template.
+2. Pick a size:
+   - small: 3 nodes, 4 CPU / 16 GiB each. For dev and test. No approval needed.
+   - medium: 5 nodes, 8 CPU / 32 GiB each. Needs approval from your team lead.
+   - large: anything bigger. Needs approval from the platform team.
+3. Production clusters must be in region eu-west and have backups enabled.
+4. The usual turnaround is 2 working days.
+```
+
+And attach it to an agent with no `mcpURL`:
+
+```yaml
+kind: AIAgentConfig
+metadata:
+  name: cluster-requests
+spec:
+  description: Explains how to request clusters and what the rules are.
+  skills:
+    - request-new-cluster
+```
+
+User: *"I need a cluster to test my app with 4 nodes, what do I do?"* → the agent calls `load_skill("request-new-cluster")` → *"Open a PLAT ticket with the 'New cluster' template. 4 nodes is more than small allows, so pick medium, which needs your team lead's approval. Expect about 2 working days."*
+
+Without the skill, an agent with no MCP server could only give a generic, made-up answer. Note: the same skill could be attached to the `rancher` agent instead; a separate skills-only agent only makes sense when it should have no cluster access at all.
+
+### 4. Validation
+
+- Frontmatter `name`/`description` present and valid; name matches the CRD name.
+- Backticked tool names in the body checked (best effort) against the agent's tools. Unknown tools are a **warning**, since they may be hidden by `toolSet` or the MCP server may be down.
+- Missing or disabled skill referenced by an agent → warning on the `AIAgentConfig` status.
+
+---
+
+## Per-agent vs supervisor skills
+
+- **Child agents** own most skills, since skills describe tools and tools belong to children.
+- **Supervisor/planner** get `scope: supervisor` skills: orchestration procedures, e.g. *"Upgrade readiness: 1) ask `rancher` for node/workload health, 2) ask `fleet` for non-ready GitRepos, 3) combine into a go/no-go table"*.
+  - Supervisor mode: same `SkillsMiddleware` on the supervisor.
+  - Planner mode: catalog in the planner prompt; `_create_plan` loads the skill so subtasks follow it (a skill is basically a plan template).
+  - Single-agent mode: supervisor skills are ignored.
+- Child skill **names/descriptions** are appended to each child's tool description seen by the supervisor, to improve routing.
+
+**RBAC:** child skills are visible only through accessible agents (free). Supervisor skills can declare `metadata.agents: "rancher,fleet"` and are hidden if any listed agent is inaccessible. Per-skill RBAC (`resourceNames`) can come later.
+
+---
+
+## User flows
+
+**Admin:** creates an `AIAgentSkill` (UI or `kubectl`), adds it to agents' `spec.skills` or sets `scope: supervisor`, checks the status for warnings. New chat sessions pick it up (skills load per WebSocket connection, like tools). Optionally creates a skills-only agent, e.g. "Cluster Requests" (see [MCP becomes optional](#3-mcp-becomes-optional)).
+
+**End user (supervisor mode):**
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant S as Supervisor
+    participant C as Child agent (rancher)
+    participant M as MCP server
+    U->>S: "my pod payments-api keeps restarting"
+    Note over S: child descriptions + child skill names
+    S->>C: invoke("diagnose restarting pod payments-api")
+    C->>C: load_skill("troubleshoot-crashloop")
+    C-->>U: event: Using skill "troubleshoot-crashloop"
+    C->>M: getResource / getPodLogs
+    M-->>C: results
+    C-->>S: diagnosis
+    S-->>U: final answer
+```
+
+The user doesn't pick skills; the model activates them. Human validation still applies to any write. *Future:* user-triggered skills (`/troubleshoot-crashloop`).
+
+---
+
+## Security
+
+- Skills are prompts and can carry prompt injection: only privileged users can write `AIAgentSkill` (`liz-user` gets no write access).
+- Skills can't grant capabilities or bypass human validation/RBAC; those are enforced outside the LLM.
+- Limit catalog size and `load_skill` output (`tool_response_overflow_middleware` already covers large outputs).
+
+---
+
+
+## Alternative (not proposed): skills served by MCP
+
+Skills could instead be served by MCP servers via the MCP Skills extension (SEP-2640). The FastMCP client supports `list_skills()` / `get_skill()` (opt-in via `SkillsClientExtension`, reachable through `MCPAdapter.client`), and FastMCP servers can publish a directory with `SkillsDirectoryProvider`.
+
+- ✅ One entry point and auth model; skills versioned with the tools they describe; per-user scoping by the server.
+- ❌ `rancher-ai-mcp` is **Go**, so FastMCP providers can't be used; we'd have to implement `skill://` resources + `skills/list` there, or run a separate skills server.
+- ❌ Third-party MCP servers rarely serve skills.
+- ❌ Customizing a skill means redeploying an MCP server.
+- ❌ The supervisor/planner has no MCP server.
+- ❌ SEP-2640 is new and still changing.
+
+It could be added later as a second skill source feeding the same `SkillsMiddleware`, if SEP-2640 matures and there's demand.

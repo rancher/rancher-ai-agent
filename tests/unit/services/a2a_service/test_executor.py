@@ -1,5 +1,7 @@
 import pytest
 
+from app.services.llm import LLMNotConfiguredError
+
 
 def test_streams_the_agent_reply_as_an_artifact_and_completes(harness):
     from tests.unit.services.a2a_service.conftest import FakeGraph, text_event
@@ -165,6 +167,101 @@ async def test_a_failure_to_close_the_run_does_not_hide_the_cancellation():
     _, close = await _cancel_running_task(close_side_effect=RuntimeError("checkpointer down"))
 
     close.assert_awaited_once()
+
+
+def test_an_error_with_a_status_code_fails_the_task_with_that_code(harness):
+    from tests.unit.services.a2a_service.conftest import FakeGraph
+
+    class ModelError(Exception):
+        status_code = 404
+
+    h = harness(FakeGraph(error=ModelError("https://secret-endpoint/chat/completions: no deployment")))
+
+    task = _task(h.send("hi"))
+
+    assert _state(task) == "TASK_STATE_FAILED"
+    assert _status_text(task) == "The request failed (HTTP 404). See the Liz logs for details."
+
+
+def test_an_unexpected_error_fails_the_task_without_leaking_details(harness):
+    from tests.unit.services.a2a_service.conftest import FakeGraph
+
+    h = harness(FakeGraph(error=RuntimeError("password=hunter2")))
+
+    task = _task(h.send("hi"))
+
+    assert _state(task) == "TASK_STATE_FAILED"
+    assert "hunter2" not in _status_text(task)
+    assert "logs" in _status_text(task)
+
+
+def test_text_already_streamed_does_not_stop_the_task_failing(harness):
+    from tests.unit.services.a2a_service.conftest import FakeGraph, text_event
+
+    h = harness(FakeGraph(events=[text_event("Partial")], error=RuntimeError("boom")))
+
+    task = _task(h.send("hi"))
+
+    assert _state(task) == "TASK_STATE_FAILED"
+
+
+def test_an_error_building_the_agent_fails_the_task(harness):
+    from tests.unit.services.a2a_service.conftest import FakeGraph
+
+    h = harness(FakeGraph())
+    h.build.side_effect = RuntimeError("kubernetes unreachable at 10.0.0.1")
+
+    task = _task(h.send("hi"))
+
+    assert _state(task) == "TASK_STATE_FAILED"
+    assert "10.0.0.1" not in _status_text(task)
+
+
+def test_an_unconfigured_model_is_reported_as_such(harness):
+    from tests.unit.services.a2a_service.conftest import FakeGraph
+
+    def unconfigured():
+        raise LLMNotConfiguredError("LLM Model not configured.")
+
+    h = harness(FakeGraph(), get_llm=unconfigured)
+
+    task = _task(h.send("hi"))
+
+    assert _state(task) == "TASK_STATE_FAILED"
+    assert _status_text(task) == "The language model is not configured: LLM Model not configured."
+
+
+def test_a_value_error_building_the_model_does_not_leak_its_details(harness):
+    from tests.unit.services.a2a_service.conftest import FakeGraph
+
+    def invalid():
+        raise ValueError("1 validation error: api_key input_value='sk-secret'")
+
+    h = harness(FakeGraph(), get_llm=invalid)
+
+    task = _task(h.send("hi"))
+
+    assert _state(task) == "TASK_STATE_FAILED"
+    assert "sk-secret" not in _status_text(task)
+
+
+def test_a_failure_in_a_streamed_request_ends_the_stream_with_a_failed_task(harness):
+    from tests.unit.services.a2a_service.conftest import FakeGraph
+
+    class ModelError(Exception):
+        status_code = 404
+
+    h = harness(FakeGraph(error=ModelError("no deployment")))
+
+    events = h.send_streaming("hi")
+
+    assert not [e for e in events if "error" in e], events
+    states = [
+        e["result"]["statusUpdate"]["status"]["state"]
+        for e in events
+        if "statusUpdate" in e.get("result", {})
+    ]
+    assert states[-1] == "TASK_STATE_FAILED"
 
 
 def _task(response: dict) -> dict:

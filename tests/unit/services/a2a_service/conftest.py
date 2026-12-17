@@ -54,12 +54,12 @@ class FakeGraph:
 
 
 class A2AHarness:
-    def __init__(self, graph: FakeGraph, agents_metadata=None, can_access=True):
+    def __init__(self, graph: FakeGraph, agents_metadata=None, can_access=True, get_llm=None):
         self.graph = graph
         self.build = AsyncMock(
             return_value=(graph, agents_metadata or [{"name": "rancher", "status": "active"}])
         )
-        executor = LizExecutor(get_llm=lambda: MagicMock(), build=self.build)
+        executor = LizExecutor(get_llm=get_llm or (lambda: MagicMock()), build=self.build)
         card = build_agent_card([], base_url="http://testserver")
         handler = DefaultRequestHandlerV2(
             agent_executor=executor, task_store=InMemoryTaskStore(), agent_card=card
@@ -89,6 +89,26 @@ class A2AHarness:
         }
         return self.client.post(A2A_PATH, json=body, headers=VERSION).json()
 
+
+    def send_streaming(self, text: str, **message_fields) -> list[dict]:
+        """The decoded server-sent events of a SendStreamingMessage call."""
+        import json
+
+        body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendStreamingMessage",
+            "params": {"message": {
+                "messageId": "m-1", "role": "ROLE_USER", "parts": [{"text": text}],
+                **message_fields,
+            }},
+        }
+        with self.client.stream("POST", A2A_PATH, json=body, headers=VERSION) as response:
+            return [
+                json.loads(line.removeprefix("data:").strip())
+                for line in response.iter_lines()
+                if line.startswith("data:")
+            ]
 
     def cancel(self, task_id: str) -> dict:
         body = {"jsonrpc": "2.0", "id": 2, "method": "CancelTask", "params": {"id": task_id}}

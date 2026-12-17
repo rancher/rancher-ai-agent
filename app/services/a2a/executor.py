@@ -28,6 +28,7 @@ from ..agent._constants import NeedsOauth2, NoAgentAvailableError
 from ..agent.factory import build_agent
 from ..agent.stopped_run import close_stopped_run
 from ..agent.supervisor import SupervisorGraph
+from ..llm import LLMNotConfiguredError
 from ..agent.streaming import (
     extract_interrupt_value,
     extract_streaming_text,
@@ -63,12 +64,25 @@ class LizExecutor(AgentExecutor):
             await event_queue.enqueue_event(new_task_from_user_message(context.message))
         await updater.start_work()
 
+        try:
+            await self._run(context, connection, user_id, updater)
+        except Exception as e:  # CancelledError is not an Exception, so cancellation still propagates
+            logging.error("A2A task %s failed", context.task_id, exc_info=True)
+            await updater.failed(_text(updater, _failure_message(e)))
+
+    async def _run(self, context: RequestContext, connection: HTTPConnection, user_id: str, updater: TaskUpdater) -> None:
         if not await connection.app.memory_manager.can_access_thread(context.context_id, user_id):
             await updater.failed(_text(updater, "You do not have access to this conversation."))
             return
 
         try:
-            graph, agents = await self._build(llm=self._get_llm(), connection=connection)
+            llm = self._get_llm()
+        except LLMNotConfiguredError as e:  # fixed text saying which setting is missing; any other error stays hidden
+            await updater.failed(_text(updater, f"The language model is not configured: {e}"))
+            return
+
+        try:
+            graph, agents = await self._build(llm=llm, connection=connection)
         except NoAgentAvailableError as e:
             await updater.failed(_text(updater, str(e)))
             return
@@ -102,6 +116,7 @@ class LizExecutor(AgentExecutor):
 
         if not interrupted:
             await updater.complete()
+
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         await TaskUpdater(event_queue, context.task_id, context.context_id).cancel()
@@ -182,6 +197,14 @@ async def _close_cancelled_run(graph, config: dict) -> None:
 
 def _text(updater: TaskUpdater, text: str) -> Message:
     return updater.new_agent_message([Part(text=text)])
+
+
+def _failure_message(error: Exception) -> str:
+    """What the caller is told about an unexpected error: never the error's own text,
+    which can carry endpoints, addresses or credentials. The details are in the log."""
+    status = getattr(error, "status_code", None)
+    prefix = f"The request failed (HTTP {status})." if isinstance(status, int) else "The request failed."
+    return f"{prefix} See the Liz logs for details."
 
 
 def _auth_message(agent_name: str) -> str:

@@ -70,6 +70,47 @@ def test_extended_card_is_not_advertised_as_having_a_further_extension():
     assert card.capabilities.extended_agent_card is False
 
 
+def test_card_offers_the_rancher_oauth_authorization_code_flow():
+    card = build_agent_card(
+        [_agent("rancher")], base_url="https://liz.example.com", rancher_url="https://rancher.example.com"
+    )
+
+    oauth = card.security_schemes["rancherOAuth"].oauth2_security_scheme
+    flow = oauth.flows.authorization_code
+    assert flow.authorization_url == "https://rancher.example.com/oidc/authorize"
+    assert flow.token_url == "https://rancher.example.com/oidc/token"
+    assert dict(flow.scopes).keys() == {"openid", "profile", "offline_access"}
+    assert oauth.oauth2_metadata_url == "https://rancher.example.com/oidc/.well-known/openid-configuration"
+
+
+def test_card_accepts_either_oauth_or_a_bearer_token():
+    card = build_agent_card(
+        [_agent("rancher")], base_url="https://liz.example.com", rancher_url="https://rancher.example.com"
+    )
+
+    alternatives = [set(r.schemes) for r in card.security_requirements]
+    assert alternatives == [{"rancherOAuth"}, {"rancherToken"}]
+
+
+def test_oauth_urls_ignore_a_trailing_slash_on_the_rancher_url():
+    card = build_agent_card([], base_url="https://liz.example.com", rancher_url="https://rancher.example.com/")
+
+    flow = card.security_schemes["rancherOAuth"].oauth2_security_scheme.flows.authorization_code
+    assert flow.authorization_url == "https://rancher.example.com/oidc/authorize"
+
+
+def test_card_without_a_rancher_url_only_offers_the_bearer_token():
+    card = build_agent_card([_agent("rancher")], base_url="https://liz.example.com")
+
+    assert set(card.security_schemes) == {"rancherToken"}
+
+
+def test_public_card_also_offers_oauth():
+    card = build_public_card(base_url="https://liz.example.com", rancher_url="https://rancher.example.com")
+
+    assert "rancherOAuth" in card.security_schemes
+
+
 def _agent(name: str, display: str = "", description: str = "") -> AgentConfig:
     return AgentConfig(
         name=name,

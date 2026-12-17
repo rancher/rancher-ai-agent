@@ -64,6 +64,70 @@ def test_tasks_use_the_database_when_storage_is_enabled(enabled, monkeypatch):
     assert app.state.a2a_engine.url.drivername == "postgresql+psycopg_async"
 
 
+def test_the_public_agent_card_is_logged_on_startup(enabled, caplog):
+    with caplog.at_level("INFO"):
+        mount_a2a(FastAPI())
+
+    assert "Agent Card" in caplog.text
+    assert '"name": "Liz"' in caplog.text
+    assert "https://rancher.example.com/v1/api/a2a" in caplog.text
+
+
+def test_nothing_is_logged_when_a2a_is_disabled(monkeypatch, caplog):
+    monkeypatch.delenv("A2A_ENABLED", raising=False)
+
+    with caplog.at_level("INFO"):
+        mount_a2a(FastAPI())
+
+    assert "Agent Card" not in caplog.text
+
+
+def test_public_card_offers_oauth_through_rancher(enabled):
+    card = _client().get(CARD_PATH).json()
+
+    flow = card["securitySchemes"]["rancherOAuth"]["oauth2SecurityScheme"]["flows"]["authorizationCode"]
+    assert flow["authorizationUrl"] == "https://rancher.example.com/oidc/authorize"
+    assert flow["tokenUrl"] == "https://rancher.example.com/oidc/token"
+    assert "rancherToken" in card["securitySchemes"]
+
+
+def test_extended_card_offers_oauth_too(enabled):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "GetExtendedAgentCard", "params": {}}
+    with patch("app.routers.a2a.get_user_id_from_token", _resolve), \
+         patch("app.routers.a2a.load_agents_for_user", AsyncMock(return_value=[_agent("rancher")])):
+        response = _client().post(RPC_PATH, json=body, headers=HEADERS)
+
+    assert "rancherOAuth" in response.json()["result"]["securitySchemes"]
+
+
+def test_the_rancher_url_falls_back_to_the_cluster_setting(enabled, monkeypatch):
+    monkeypatch.delenv("RANCHER_URL")
+
+    with patch("app.routers.a2a.load_cluster_rancher_url", return_value="https://internal.example.com"):
+        card = _client().get(CARD_PATH).json()
+
+    flow = card["securitySchemes"]["rancherOAuth"]["oauth2SecurityScheme"]["flows"]["authorizationCode"]
+    assert flow["authorizationUrl"] == "https://internal.example.com/oidc/authorize"
+
+
+def test_card_only_offers_a_bearer_token_when_the_rancher_url_is_unknown(enabled, monkeypatch):
+    monkeypatch.delenv("RANCHER_URL")
+
+    with patch("app.routers.a2a.load_cluster_rancher_url", return_value=None):
+        card = _client().get(CARD_PATH).json()
+
+    assert list(card["securitySchemes"]) == ["rancherToken"]
+
+
+def test_mounting_does_not_look_up_the_rancher_url_in_the_cluster(enabled, monkeypatch):
+    monkeypatch.delenv("RANCHER_URL")
+
+    with patch("app.routers.a2a.load_cluster_rancher_url", return_value=None) as load:
+        mount_a2a(FastAPI())
+
+    load.assert_not_called()
+
+
 def _agent(name: str) -> AgentConfig:
     return AgentConfig(
         name=name, displayName=name.title(), description=f"{name} agent",
@@ -75,6 +139,7 @@ def _agent(name: str) -> AgentConfig:
 def enabled(monkeypatch):
     monkeypatch.setenv("A2A_ENABLED", "true")
     monkeypatch.setenv("A2A_BASE_URL", "https://rancher.example.com")
+    monkeypatch.setenv("RANCHER_URL", "https://rancher.example.com")
 
 
 def _client() -> TestClient:

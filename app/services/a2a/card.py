@@ -5,7 +5,10 @@ from a2a.types.a2a_pb2 import (
     AgentCard,
     AgentInterface,
     AgentSkill,
+    AuthorizationCodeOAuthFlow,
     HTTPAuthSecurityScheme,
+    OAuth2SecurityScheme,
+    OAuthFlows,
     SecurityRequirement,
     SecurityScheme,
     StringList,
@@ -15,6 +18,12 @@ from ..agent.loader import AgentConfig
 
 A2A_PATH = "/v1/api/a2a"
 SECURITY_SCHEME = "rancherToken"
+OAUTH_SCHEME = "rancherOAuth"
+OAUTH_SCOPES = {
+    "openid": "Identify the user to Liz.",
+    "profile": "Read the user's profile.",
+    "offline_access": "Refresh the access token without signing in again.",
+}
 TEXT = "text/plain"
 
 # A card must list at least one skill, so this stands in when there are no agents to list.
@@ -27,14 +36,20 @@ GENERIC_SKILL = AgentSkill(
 
 
 def build_agent_card(
-    agent_configs: list[AgentConfig], base_url: str, extended_card: bool = False
+    agent_configs: list[AgentConfig],
+    base_url: str,
+    extended_card: bool = False,
+    rancher_url: str | None = None,
 ) -> AgentCard:
     """Describe Liz, with one skill per agent the caller can reach (a generic one if none).
 
-    Pure: callers pass in the (already RBAC-filtered) configs and the externally
-    visible base URL. ``extended_card`` advertises that an authenticated caller can
-    fetch a fuller card.
+    Callers pass in the (already RBAC-filtered) configs and the externally
+    visible base URL; nothing is read from the environment here. ``extended_card``
+    advertises that an authenticated caller can fetch a fuller card. With a
+    ``rancher_url`` the card also offers Rancher's OAuth2 authorization code flow,
+    as an alternative to sending a Rancher token directly.
     """
+    security_schemes, security_requirements = _security(rancher_url)
     return AgentCard(
         name="Liz",
         description="The Rancher AI agent. Manages Rancher resources through specialised agents.",
@@ -54,20 +69,41 @@ def build_agent_card(
             for c in agent_configs
         ]
         or [GENERIC_SKILL],
-        security_schemes={
-            SECURITY_SCHEME: SecurityScheme(
-                http_auth_security_scheme=HTTPAuthSecurityScheme(
-                    scheme="Bearer",
-                    description="A Rancher API token (the value of R_SESS).",
-                )
-            )
-        },
-        security_requirements=[
-            SecurityRequirement(schemes={SECURITY_SCHEME: StringList()})
-        ],
+        security_schemes=security_schemes,
+        security_requirements=security_requirements,
     )
 
 
-def build_public_card(base_url: str) -> AgentCard:
+def _security(rancher_url: str | None):
+    """The ways a caller may authenticate: a Rancher token, or OAuth via Rancher when known."""
+    schemes = {
+        SECURITY_SCHEME: SecurityScheme(
+            http_auth_security_scheme=HTTPAuthSecurityScheme(
+                scheme="Bearer",
+                description="A Rancher API token (the value of R_SESS).",
+            )
+        )
+    }
+    requirements = [SecurityRequirement(schemes={SECURITY_SCHEME: StringList()})]
+    if rancher_url:
+        issuer = rancher_url.rstrip("/") + "/oidc"
+        schemes[OAUTH_SCHEME] = SecurityScheme(
+            oauth2_security_scheme=OAuth2SecurityScheme(
+                description="Sign in with Rancher. The client must be registered in Rancher (an OIDCClient).",
+                flows=OAuthFlows(
+                    authorization_code=AuthorizationCodeOAuthFlow(
+                        authorization_url=f"{issuer}/authorize",
+                        token_url=f"{issuer}/token",
+                        scopes=OAUTH_SCOPES,
+                    )
+                ),
+                oauth2_metadata_url=f"{issuer}/.well-known/openid-configuration",
+            )
+        )
+        requirements.insert(0, SecurityRequirement(schemes={OAUTH_SCHEME: StringList(list=["openid"])}))
+    return schemes, requirements
+
+
+def build_public_card(base_url: str, rancher_url: str | None = None) -> AgentCard:
     """The card served to anyone: no agent list, which is only for authenticated callers."""
-    return build_agent_card([], base_url, extended_card=True)
+    return build_agent_card([], base_url, extended_card=True, rancher_url=rancher_url)

@@ -35,7 +35,7 @@ def _with_cookies(scope: Scope, cookies: Mapping[str, str]) -> Scope:
 
 
 class A2AAuthMiddleware:
-    """Pure ASGI middleware protecting every path under ``path_prefix``."""
+    """ASGI middleware (not built on BaseHTTPMiddleware) protecting every path under ``path_prefix``."""
 
     def __init__(self, app: ASGIApp, path_prefix: str, resolve_user: ResolveUser):
         self.app = app

@@ -20,6 +20,7 @@ from ..services.a2a.card import A2A_PATH, build_agent_card, build_public_card
 from ..services.a2a.store import create_task_store
 from ..services.a2a.executor import LizExecutor, RancherCallContextBuilder
 from ..services.agent.factory import _load_agents_for_user as load_agents_for_user
+from ..services.auth import _load_rancher_url as load_cluster_rancher_url
 from ..services.auth import get_user_id_from_token
 
 
@@ -31,9 +32,9 @@ def _base_url() -> str:
     return os.environ.get("A2A_BASE_URL") or os.environ.get("RANCHER_URL", "") or "http://localhost"
 
 
-def _rancher_url() -> str:
-    """The Rancher URL clients use for sign-in, from ``RANCHER_URL``; empty when unset."""
-    return os.environ.get("RANCHER_URL", "").strip()
+def _rancher_url() -> str | None:
+    """The Rancher URL, found the same way the rest of Liz finds it."""
+    return os.environ.get("RANCHER_URL", "").strip() or load_cluster_rancher_url()
 
 
 async def _resolve_user(cookies: Mapping[str, str]) -> str | None:
@@ -47,7 +48,7 @@ def mount_a2a(app: FastAPI) -> None:
 
     rancher_url = _rancher_url()
     if not rancher_url:
-        logging.warning("A2A_ENABLED is true but RANCHER_URL is not set, so A2A is disabled")
+        logging.warning("A2A_ENABLED is true but no Rancher URL is known (set RANCHER_URL), so A2A is disabled")
         return
 
     base_url = _base_url()

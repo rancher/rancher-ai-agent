@@ -127,11 +127,11 @@ Liz can be called by other agents over the [A2A protocol](https://a2a-protocol.o
 
 | Setting | Purpose |
 |---------|---------|
-| `A2A_ENABLED` | Mounts the A2A routes when `true`. Needs `RANCHER_URL`; without it A2A stays off and a warning is logged. Helm: `a2a.enabled`. |
+| `A2A_ENABLED` | Mounts the A2A routes when `true`. Needs a Rancher URL (see below); without one A2A stays off and a warning is logged. Helm: `a2a.enabled`. |
 | `A2A_BASE_URL` | Externally reachable URL advertised in the Agent Card (falls back to `RANCHER_URL`). Helm: `a2a.baseUrl`. |
 
 * The public Agent Card is at `/.well-known/agent-card.json`. It needs no credentials and doesn't reveal which agents are configured: it has a single generic "Rancher assistant" skill.
-* The card offers two ways to authenticate: the OAuth 2 authorization code flow with Rancher (`<rancher>/oidc/authorize` and `<rancher>/oidc/token`), or a Rancher token sent as a Bearer token. The OAuth option needs Rancher's `oidc-provider` feature enabled and an `OIDCClient` registered for the calling client. The URLs come from `RANCHER_URL`, which must be the address clients can reach. A2A is not enabled unless it is set.
+* The card offers two ways to authenticate: the OAuth 2 authorization code flow with Rancher (`<rancher>/oidc/authorize` and `<rancher>/oidc/token`), or a Rancher token sent as a Bearer token. The OAuth option needs Rancher's `oidc-provider` feature enabled and an `OIDCClient` registered for the calling client. Liz takes the Rancher URL from `RANCHER_URL`, or else the `internal-server-url` setting, as it does for authentication and RBAC. A2A is not enabled if neither gives a URL.
 * Liz checks every token by asking Rancher whether it is a valid session (`/v3/users?me=true`). Rancher accepts the access tokens its OIDC provider issues there, so the OAuth flow needs no extra handling in Liz.
 * JSON-RPC is served at `/v1/api/a2a` and needs `Authorization: Bearer <Rancher token>` (or the `R_SESS` cookie). The token is checked against Rancher, and agent access follows the same RBAC rules as the chat.
 * `GetExtendedAgentCard` (authenticated) returns the card with one skill per agent the caller may use, following the same RBAC rules as the chat.

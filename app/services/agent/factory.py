@@ -1,5 +1,6 @@
 import os
 import logging
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 
 import httpx2
@@ -192,9 +193,9 @@ async def _load_mcp_tools(agent_cfg: AgentConfig, websocket: WebSocket) -> list:
     """
 
     mcp_client = await create_mcp_client(agent_cfg, websocket)
-    
+
     try:
-        tools = await mcp_client.list_tools()
+        tools = await _list_tools_on_held_session(mcp_client, websocket)
     except* Exception as eg:
         error_message = " ".join(str(e) for e in eg.exceptions)
 
@@ -220,6 +221,41 @@ async def _load_mcp_tools(agent_cfg: AgentConfig, websocket: WebSocket) -> list:
     _update_agent_status(agent_cfg, True, 'MCPConnectionSucceeded', 'MCP tools loaded successfully')
     return tools
 
+
+
+def _mcp_exit_stack(websocket: WebSocket) -> AsyncExitStack:
+    """Return the WebSocket's exit stack for MCP sessions, creating it on first use."""
+    stack = getattr(websocket.state, "mcp_exit_stack", None)
+    if stack is None:
+        stack = AsyncExitStack()
+        websocket.state.mcp_exit_stack = stack
+    return stack
+
+
+async def close_mcp_sessions(websocket: WebSocket) -> None:
+    """Close every MCP session held open for this WebSocket."""
+    stack = getattr(websocket.state, "mcp_exit_stack", None)
+    if stack is not None:
+        await stack.aclose()
+
+
+async def _list_tools_on_held_session(mcp_client: MCPAdapter, websocket: WebSocket) -> list:
+    """
+    Open the MCP adapter until the WebSocket closes, and load the tools on it.
+
+    This is the usage MCPAdapter documents (``async with adapter: ...``). Tool calls then
+    reuse the session that listed the tools, which is where the MCP SDK keeps the map it
+    uses to send x-mcp-header arguments as Mcp-Param-* headers.
+    """
+    # The local stack closes the adapter if list_tools() raises. On success, pop_all() moves
+    # the pending close into a new stack, leaving this one empty, and push_async_exit() registers
+    # that close on the WebSocket's stack (without re-entering), so the adapter stays open until
+    # close_mcp_sessions() runs on disconnect.
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(mcp_client)
+        tools = await mcp_client.list_tools()
+        _mcp_exit_stack(websocket).push_async_exit(stack.pop_all())
+    return tools
 
 
 def needs_oauth2_login(agent_cfg: AgentConfig, mcp_client: MCPAdapter, error_message: str) -> bool:

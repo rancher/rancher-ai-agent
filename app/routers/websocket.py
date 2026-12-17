@@ -8,7 +8,7 @@ from typing import Any
 
 from ..dependencies import get_llm
 from ..services.agent._constants import NoAgentAvailableError, NeedsOauth2
-from ..services.agent.factory import build_agent, reload_agent_tools
+from ..services.agent.factory import build_agent, close_mcp_sessions, reload_agent_tools
 from ..services.agent.loader import load_agent_configs
 from ..services.agent.supervisor import SupervisorGraph
 from ..services.agent.planner import format_stopped_plan_event
@@ -87,7 +87,16 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str = None, llm: B
 
     await websocket.accept()
     logging.debug("ws/messages connection opened")
-    
+
+    try:
+        await _serve_websocket(websocket, thread_id, user_id, llm)
+    finally:
+        # MCP sessions are held open for the whole chat so tool calls reuse them.
+        await close_mcp_sessions(websocket)
+
+
+async def _serve_websocket(websocket: WebSocket, thread_id: str, user_id: str, llm: BaseLanguageModel):
+    """Build the agent for an accepted WebSocket and handle its messages until it disconnects."""
     try:
         agent, agents_metadata =  await build_agent(llm=llm, websocket=websocket) 
     except NoAgentAvailableError as e:

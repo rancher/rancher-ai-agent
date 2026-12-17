@@ -7,6 +7,7 @@ import pytest
 import os
 from unittest.mock import MagicMock, AsyncMock, patch
 from contextlib import AsyncExitStack
+from types import SimpleNamespace
 
 from app.services.agent.factory import (
     build_agent,
@@ -16,8 +17,14 @@ from app.services.agent.factory import (
     _load_mcp_tools,
     _OAuth2BearerAuth,
     needs_oauth2_login,
+    close_mcp_sessions,
 )
 from app.services.agent.loader import AuthenticationType
+
+
+def _mock_mcp_adapter():
+    """An MCPAdapter mock; MagicMock already supports ``async with``."""
+    return MagicMock()
 
 
 @pytest.fixture(autouse=True)
@@ -105,7 +112,7 @@ async def test_build_agent_three_agents(mock_update_status, mock_create_client, 
     mock_load_configs.return_value = [mock_config1, mock_config2, mock_config3]
     
     # Mock MCP client
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_tools = [MagicMock()]
     mock_client_instance.list_tools = AsyncMock(return_value=mock_tools)
     mock_create_client.return_value = mock_client_instance
@@ -188,7 +195,7 @@ async def test_build_agent_filters_tools_by_toolset(mock_update_status, mock_cre
     
     all_tools = [tool_rancher_core, tool_rancher_extensions, tool_fleet, tool_no_toolset]
     
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_client_instance.list_tools = AsyncMock(return_value=all_tools)
     mock_create_client.return_value = mock_client_instance
     
@@ -264,14 +271,14 @@ async def test_build_agent_one_fails_mcp_connection(mock_update_status, mock_cre
     
     # Mock MCP client - first one fails, others succeed
     # Create three different client instances
-    mock_client_fail = MagicMock()
+    mock_client_fail = _mock_mcp_adapter()
     mock_client_fail.list_tools = AsyncMock(side_effect=Exception("Connection refused: invalid MCP URL"))
     
-    mock_client_success1 = MagicMock()
+    mock_client_success1 = _mock_mcp_adapter()
     mock_tools = [MagicMock()]
     mock_client_success1.list_tools = AsyncMock(return_value=mock_tools)
     
-    mock_client_success2 = MagicMock()
+    mock_client_success2 = _mock_mcp_adapter()
     mock_client_success2.list_tools = AsyncMock(return_value=mock_tools)
     
     # Return different clients on each call
@@ -341,7 +348,7 @@ async def test_build_agent_all_fail_mcp_connection(mock_update_status, mock_crea
     mock_load_configs.return_value = [mock_config1, mock_config2]
     
     # Mock MCP client - all fail
-    mock_client_fail = MagicMock()
+    mock_client_fail = _mock_mcp_adapter()
     mock_client_fail.list_tools = AsyncMock(side_effect=Exception("Connection refused: invalid MCP URL"))
     
     mock_create_client.return_value = mock_client_fail
@@ -501,7 +508,7 @@ async def test_load_mcp_tools_success(mock_update_status, mock_create_client):
     mock_config.name = "TestAgent"
     mock_config.toolset = None
     
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_tools = [MagicMock()]
     mock_client_instance.list_tools = AsyncMock(return_value=mock_tools)
     mock_create_client.return_value = mock_client_instance
@@ -524,7 +531,7 @@ async def test_load_mcp_tools_mcp_failure(mock_update_status, mock_create_client
     mock_config = MagicMock()
     mock_config.name = "TestAgent"
     
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_client_instance.list_tools = AsyncMock(side_effect=Exception("Connection failed"))
     mock_create_client.return_value = mock_client_instance
     
@@ -567,7 +574,7 @@ async def test_load_mcp_tools_filters_by_toolset(mock_update_status, mock_create
     tool_no_meta.name = "generic_tool"
     tool_no_meta.metadata = {}
 
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_client_instance.list_tools = AsyncMock(return_value=[tool_matching, tool_other, tool_multi_after, tool_multi_before, tool_no_meta])
     mock_create_client.return_value = mock_client_instance
 
@@ -756,7 +763,7 @@ async def test_load_mcp_tools_oauth2_unauthorized_raises_needs_oauth2(mock_updat
 
     auth = _OAuth2BearerAuth(None)
     auth.unauthorized = True
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_client_instance.oauth2_auth = auth
     mock_client_instance.list_tools = AsyncMock(side_effect=Exception("Server returned an error response"))
     mock_create_client.return_value = mock_client_instance
@@ -776,7 +783,7 @@ async def test_load_mcp_tools_oauth2_other_error_raises_no_agent(mock_update_sta
     mock_config.name = "TestAgent"
     mock_config.authentication = AuthenticationType.OAUTH2
 
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_client_instance.oauth2_auth = _OAuth2BearerAuth("tok")
     mock_client_instance.list_tools = AsyncMock(side_effect=Exception("Server returned an error response"))
     mock_create_client.return_value = mock_client_instance
@@ -798,3 +805,55 @@ def test_needs_oauth2_login_ignores_non_oauth2_agents():
     assert needs_oauth2_login(oauth2_cfg, mock_client, "Server returned an error response") is True
     assert needs_oauth2_login(none_cfg, mock_client, "Server returned an error response") is False
     assert needs_oauth2_login(none_cfg, mock_client, "401 Unauthorized") is False
+
+
+# ============================================================================
+# Held MCP session Tests
+# ============================================================================
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.create_mcp_client')
+@patch('app.services.agent.factory._update_agent_status')
+async def test_load_mcp_tools_holds_session_until_websocket_closes(mock_update_status, mock_create_client):
+    """Verify the MCP session that listed the tools stays open until the WebSocket's sessions are closed."""
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None)
+    adapter = _mock_mcp_adapter()
+    adapter.list_tools = AsyncMock(return_value=[MagicMock()])
+    mock_create_client.return_value = adapter
+
+    await _load_mcp_tools(mock_config, websocket)
+
+    adapter.__aenter__.assert_awaited_once()
+    adapter.__aexit__.assert_not_awaited()
+
+    await close_mcp_sessions(websocket)
+    adapter.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.create_mcp_client')
+@patch('app.services.agent.factory._update_agent_status')
+async def test_load_mcp_tools_closes_session_when_listing_fails(mock_update_status, mock_create_client):
+    """Verify a failed listing closes the adapter instead of leaving it open for the WebSocket."""
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    adapter = _mock_mcp_adapter()
+    adapter.list_tools = AsyncMock(side_effect=Exception("boom"))
+    mock_create_client.return_value = adapter
+
+    with pytest.raises(NoAgentAvailableError):
+        await _load_mcp_tools(MagicMock(authentication=AuthenticationType.NONE), websocket)
+
+    adapter.__aexit__.assert_awaited_once()
+    await close_mcp_sessions(websocket)
+    adapter.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_close_mcp_sessions_without_sessions_is_noop():
+    """Verify closing a WebSocket that never held an MCP session does nothing."""
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    await close_mcp_sessions(websocket)

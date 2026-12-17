@@ -264,3 +264,44 @@ def test_create_child_agent_without_marked_tools_uses_configured_list(mock_creat
     )
 
     assert result == ["createPod"]
+
+
+# ============================================================================
+# Skills
+# ============================================================================
+
+def _skill():
+    from app.services.agent.skills import Skill
+    return Skill(name="request-new-cluster", description="How to request a cluster.", body="1. Open a PLAT ticket.")
+
+
+@patch("app.services.agent.child.create_agent")
+def test_create_child_agent_without_skills_has_no_skills_middleware(mock_create_agent, mock_llm, mock_checkpointer, agent_config):
+    create_child_agent(mock_llm, [_make_langchain_tool("listPods")], mock_checkpointer, agent_config)
+
+    middleware_types = [type(m).__name__ for m in mock_create_agent.call_args[1]["middleware"]]
+    assert "SkillsMiddleware" not in middleware_types
+
+
+@patch("app.services.agent.child.create_agent")
+def test_create_child_agent_with_skills_adds_middleware_after_history(mock_create_agent, mock_llm, mock_checkpointer, agent_config):
+    from app.services.agent.child import CHILD_TOOL_USE_INSTRUCTIONS
+
+    create_child_agent(mock_llm, [_make_langchain_tool("listPods")], mock_checkpointer, agent_config, [_skill()])
+
+    call_kwargs = mock_create_agent.call_args[1]
+    middleware_types = [type(m).__name__ for m in call_kwargs["middleware"]]
+    assert middleware_types[:2] == ["MessagesHistoryMiddleware", "SkillsMiddleware"]
+    assert CHILD_TOOL_USE_INSTRUCTIONS in call_kwargs["system_prompt"]
+
+
+@patch("app.services.agent.child.create_agent")
+def test_create_child_agent_skills_only_uses_skills_only_instructions(mock_create_agent, mock_llm, mock_checkpointer, agent_config):
+    from app.services.agent.child import CHILD_TOOL_USE_INSTRUCTIONS, SKILLS_ONLY_INSTRUCTIONS
+
+    create_child_agent(mock_llm, [], mock_checkpointer, agent_config, [_skill()])
+
+    call_kwargs = mock_create_agent.call_args[1]
+    assert call_kwargs["tools"] == []
+    assert SKILLS_ONLY_INSTRUCTIONS in call_kwargs["system_prompt"]
+    assert CHILD_TOOL_USE_INSTRUCTIONS not in call_kwargs["system_prompt"]

@@ -1,3 +1,4 @@
+import asyncio
 import os
 import logging
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from ..rbac import accessible_agent_configs, rbac_enabled, RBACError
 from ..oauth2 import get_oauth_cookie_names
 from .supervisor import create_supervisor_agent, ChildAgent, SupervisorGraph
 from .child import create_child_agent
+from .skills import Skill, load_skills, resolve_agent_skills, supervisor_skills, warn_unknown_tools
 from .tool_meta import get_tool_meta
 from ._constants import NoAgentAvailableError, NeedsOauth2
 from fastapi import  WebSocket
@@ -85,15 +87,18 @@ async def build_agent(llm: BaseLanguageModel, websocket: WebSocket) -> tuple[Com
 
     logging.info(f"Loaded {len(agent_configs)} accessible agent configuration(s)")
 
+    # Skills are loaded once per connection, like MCP tools.
+    skills_by_name = await asyncio.to_thread(load_skills)
+
     if len(agent_configs) == 1:
         agent_cfg = agent_configs[0]
-        tools = await _load_mcp_tools(agent_cfg, websocket)
-        graph = create_child_agent(llm, tools, checkpointer, agent_cfg)
+        tools, skills = await _load_child_capabilities(agent_cfg, websocket, skills_by_name)
+        graph = create_child_agent(llm, tools, checkpointer, agent_cfg, skills)
         return graph, [{"name": agent_cfg.name, "status": "active"}]
 
     # Multi-agent setup
     logging.info(f"Multi-agent setup detected, creating supervisor with {len(agent_configs)} agents.")
-    child_agents, agents_metadata = await _build_child_agents(llm, agent_configs, checkpointer, websocket)
+    child_agents, agents_metadata = await _build_child_agents(llm, agent_configs, checkpointer, websocket, skills_by_name)
 
     if not child_agents:
         logging.error("Failed to create any child agents due to MCP connection issues")
@@ -105,10 +110,11 @@ async def build_agent(llm: BaseLanguageModel, websocket: WebSocket) -> tuple[Com
         logging.warning("Only one child agent connected successfully. Using it directly instead of a supervisor.")
         return child_agents[0].agent, agents_metadata
 
+    orchestration_skills = supervisor_skills(skills_by_name, {ca.config.name for ca in child_agents})
     graph = (
-        create_planner_agent(llm, child_agents, checkpointer)
+        create_planner_agent(llm, child_agents, checkpointer, orchestration_skills)
         if os.environ.get("PLAN_ENABLED", "false").lower() == "true"
-        else create_supervisor_agent(llm, child_agents, checkpointer)
+        else create_supervisor_agent(llm, child_agents, checkpointer, orchestration_skills)
     )
     supervisor = SupervisorGraph(
         graph=graph,
@@ -122,6 +128,7 @@ async def _build_child_agents(
     agent_configs: list[AgentConfig],
     checkpointer: Checkpointer,
     websocket: WebSocket,
+    skills_by_name: dict[str, Skill] | None = None,
 ) -> tuple[list[ChildAgent], list[dict]]:
     """
     Attempt to build a child agent for each config, collecting successes and failures.
@@ -134,10 +141,11 @@ async def _build_child_agents(
 
     for agent_cfg in agent_configs:
         try:
-            tools = await _load_mcp_tools(agent_cfg, websocket)
+            tools, skills = await _load_child_capabilities(agent_cfg, websocket, skills_by_name or {})
             child_agents.append(ChildAgent(
                 config=agent_cfg,
-                agent=create_child_agent(llm, tools, checkpointer, agent_cfg),
+                agent=create_child_agent(llm, tools, checkpointer, agent_cfg, skills),
+                skills=skills,
             ))
             agents_metadata.append({"name": agent_cfg.name, "status": "active"})
         except NeedsOauth2 as e:
@@ -145,7 +153,9 @@ async def _build_child_agents(
             child_agents.append(ChildAgent(
                 config=agent_cfg,
                 agent=create_child_agent(llm, [], checkpointer, agent_cfg),
-                needs_oauth2=True
+                needs_oauth2=True,
+                # Listed in the supervisor's routing description; loaded after login.
+                skills=resolve_agent_skills(agent_cfg.skills, skills_by_name or {}, agent_cfg.name),
             ))
             agents_metadata.append({"name": agent_cfg.name, "status": "active", "description": "needs_oauth2"})
         except (NoAgentAvailableError, Exception) as e:
@@ -178,8 +188,40 @@ async def reload_agent_tools(
         NoAgentAvailableError: If MCP connection fails.
     """
     checkpointer = websocket.app.memory_manager.get_checkpointer()
+    skills_by_name = await asyncio.to_thread(load_skills)
+    tools, skills = await _load_child_capabilities(agent_cfg, websocket, skills_by_name)
+    return create_child_agent(llm, tools, checkpointer, agent_cfg, skills)
+
+
+async def _load_child_capabilities(
+    agent_cfg: AgentConfig,
+    websocket: WebSocket,
+    skills_by_name: dict[str, Skill],
+) -> tuple[list, list[Skill]]:
+    """
+    Load the MCP tools and skills of a child agent.
+
+    MCP is optional when the agent has skills: a skills-only agent has no tools
+    besides ``load_skill``.
+
+    Raises:
+        NoAgentAvailableError: If the agent has neither an MCP server nor skills,
+            or the MCP connection fails.
+        NeedsOauth2: If the MCP server requires OAuth2 login.
+    """
+    skills = resolve_agent_skills(agent_cfg.skills, skills_by_name, agent_cfg.name)
+
+    if not agent_cfg.mcp_url:
+        if not skills:
+            raise NoAgentAvailableError(
+                f"Agent '{agent_cfg.name}' needs an MCP server or at least one skill."
+            )
+        logging.debug(f"Agent '{agent_cfg.name}' has no MCP server, using {len(skills)} skill(s) only")
+        return [], skills
+
     tools = await _load_mcp_tools(agent_cfg, websocket)
-    return create_child_agent(llm, tools, checkpointer, agent_cfg)
+    warn_unknown_tools(skills, {t.name for t in tools}, agent_cfg.name)
+    return tools, skills
 
 
 async def _load_mcp_tools(agent_cfg: AgentConfig, websocket: WebSocket) -> list:

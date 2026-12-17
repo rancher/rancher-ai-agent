@@ -31,6 +31,13 @@ def _disable_rbac():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _no_skills():
+    """Don't read AIAgentSkills from a cluster; skill tests patch load_skills themselves."""
+    with patch('app.services.agent.factory.load_skills', return_value={}):
+        yield
+
+
 # ============================================================================
 # build_agent Tests
 # ============================================================================
@@ -67,7 +74,7 @@ async def test_create_agent_single_agent(mock_create_child, mock_load_tools, moc
     assert result[1] == [{"name": "RancherAgent", "status": "active"}]
     mock_load_tools.assert_called_once_with(mock_agent_config, mock_websocket)
     mock_create_child.assert_called_once_with(
-        mock_llm, mock_tools, mock_checkpointer, mock_agent_config
+        mock_llm, mock_tools, mock_checkpointer, mock_agent_config, []
     )
 
 
@@ -798,3 +805,128 @@ def test_needs_oauth2_login_ignores_non_oauth2_agents():
     assert needs_oauth2_login(oauth2_cfg, mock_client, "Server returned an error response") is True
     assert needs_oauth2_login(none_cfg, mock_client, "Server returned an error response") is False
     assert needs_oauth2_login(none_cfg, mock_client, "401 Unauthorized") is False
+
+
+# ============================================================================
+# Skills / MCP optional
+# ============================================================================
+
+from app.services.agent.factory import _load_child_capabilities
+from app.services.agent.loader import AgentConfig
+from app.services.agent.skills import Skill
+
+
+def _skill(name, scope="agent", agents=None):
+    return Skill(name=name, description=f"{name} description", body="steps", scope=scope, agents=agents or [])
+
+
+def _config(name="helpdesk", mcp_url="", skills=None):
+    return AgentConfig(
+        name=name, displayName=name, description=name, system_prompt="prompt",
+        mcp_url=mcp_url, skills=skills or [],
+    )
+
+
+def _ws():
+    ws = MagicMock()
+    ws.app.memory_manager.get_checkpointer.return_value = MagicMock()
+    return ws
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._load_mcp_tools')
+async def test_skills_only_agent_skips_mcp(mock_load_tools):
+    skills = {"request-new-cluster": _skill("request-new-cluster")}
+
+    tools, resolved = await _load_child_capabilities(_config(skills=["request-new-cluster"]), MagicMock(), skills)
+
+    assert tools == []
+    assert [s.name for s in resolved] == ["request-new-cluster"]
+    mock_load_tools.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_agent_without_mcp_and_skills_fails():
+    with pytest.raises(NoAgentAvailableError, match="needs an MCP server or at least one skill"):
+        await _load_child_capabilities(_config(skills=["missing"]), MagicMock(), {})
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._load_mcp_tools')
+async def test_agent_with_mcp_gets_tools_and_skills(mock_load_tools):
+    tool = MagicMock()
+    tool.name = "getResource"
+    mock_load_tools.return_value = [tool]
+    cfg = _config(mcp_url="http://mcp", skills=["a", "missing"])
+
+    tools, resolved = await _load_child_capabilities(cfg, MagicMock(), {"a": _skill("a")})
+
+    assert tools == [tool]
+    assert [s.name for s in resolved] == ["a"]
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.load_agent_configs')
+@patch('app.services.agent.factory.create_child_agent')
+async def test_build_agent_single_skills_only_agent(mock_create_child, mock_load_configs):
+    cfg = _config(skills=["request-new-cluster"])
+    mock_load_configs.return_value = [cfg]
+    skill = _skill("request-new-cluster")
+
+    with patch('app.services.agent.factory.load_skills', return_value={skill.name: skill}):
+        graph, metadata = await build_agent(MagicMock(), _ws())
+
+    assert graph == mock_create_child.return_value
+    assert metadata == [{"name": "helpdesk", "status": "active"}]
+    assert mock_create_child.call_args.args[1] == []
+    assert mock_create_child.call_args.args[4] == [skill]
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.load_agent_configs')
+@patch('app.services.agent.factory._load_mcp_tools')
+@patch('app.services.agent.factory.create_child_agent')
+@patch('app.services.agent.factory.create_supervisor_agent')
+async def test_build_agent_passes_child_and_supervisor_skills(mock_supervisor, mock_create_child, mock_load_tools, mock_load_configs):
+    mock_load_tools.return_value = []
+    mock_load_configs.return_value = [
+        _config("rancher", mcp_url="http://mcp", skills=["crashloop"]),
+        _config("helpdesk", skills=["request-new-cluster"]),
+    ]
+    skills = {
+        "crashloop": _skill("crashloop"),
+        "request-new-cluster": _skill("request-new-cluster"),
+        "triage": _skill("triage", scope="supervisor", agents=["rancher"]),
+        "needs-fleet": _skill("needs-fleet", scope="supervisor", agents=["fleet"]),
+    }
+
+    with patch('app.services.agent.factory.load_skills', return_value=skills), \
+         patch.dict(os.environ, {"PLAN_ENABLED": "false"}):
+        await build_agent(MagicMock(), _ws())
+
+    child_agents = mock_supervisor.call_args.args[1]
+    assert {c.config.name: [s.name for s in c.skills] for c in child_agents} == {
+        "rancher": ["crashloop"],
+        "helpdesk": ["request-new-cluster"],
+    }
+    assert [s.name for s in mock_supervisor.call_args.args[3]] == ["triage"]
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.load_agent_configs')
+@patch('app.services.agent.factory._load_mcp_tools')
+@patch('app.services.agent.factory.create_child_agent')
+@patch('app.services.agent.factory.create_supervisor_agent')
+async def test_build_agent_reports_agent_without_mcp_or_skills(mock_supervisor, mock_create_child, mock_load_tools, mock_load_configs):
+    mock_load_tools.return_value = []
+    mock_load_configs.return_value = [
+        _config("rancher", mcp_url="http://mcp"),
+        _config("fleet", mcp_url="http://mcp"),
+        _config("empty"),
+    ]
+
+    _, metadata = await build_agent(MagicMock(), _ws())
+
+    empty = next(m for m in metadata if m["name"] == "empty")
+    assert empty["status"] == "error"
+    assert "needs an MCP server or at least one skill" in empty["description"]

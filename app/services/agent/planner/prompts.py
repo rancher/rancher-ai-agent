@@ -46,6 +46,19 @@ Rules you MUST follow:
   markdown code fences, or any text before or after the JSON.
 """
 
+PLANNER_PROCEDURES_SECTION = """
+
+Orchestration procedures (written by your administrators):
+When the user's request matches one of these procedures, build the plan by following its steps,
+assigning each step to the agent it names.
+
+{procedures}"""
+
+PLANNER_PROCEDURE = """### {name}
+{description}
+
+{body}"""
+
 REDUCER_PROMPT = """\
 You are summarizing the outcome of a multi-step plan for the user.
 

@@ -317,3 +317,59 @@ async def test_validate_non_oauth2_reraises_original_error(mock_create_client):
 
     with pytest.raises(MCPError):
         await _validate(_agent_config(AuthenticationType.NONE))
+
+
+# ============================================================================
+# Skills
+# ============================================================================
+
+def _skill(name, scope="agent"):
+    from app.services.agent.skills import Skill
+    return Skill(name=name, description="d", body="b", scope=scope)
+
+
+@pytest.mark.asyncio
+@patch("app.controllers.ai_agent_config._validate", new_callable=AsyncMock)
+@patch("app.controllers.ai_agent_config.load_skills", return_value={})
+async def test_create_fn_skills_only_agent_is_ready_without_mcp(mock_load_skills, mock_validate):
+    mock_load_skills.return_value = {"request-new-cluster": _skill("request-new-cluster")}
+    kwargs = _build_kwargs(spec=_make_spec(mcpURL="", skills=["request-new-cluster"]))
+
+    await create_fn(**kwargs)
+
+    status = kwargs["patch"].status
+    assert status["phase"] == "Ready"
+    assert status["conditions"][0]["message"] == "Skills-only agent (no MCP server)"
+    assert status["conditions"][1]["type"] == "SkillsResolved"
+    assert status["conditions"][1]["status"] == "True"
+    mock_validate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("app.controllers.ai_agent_config._validate", new_callable=AsyncMock)
+async def test_create_fn_without_mcp_or_skills_fails(mock_validate):
+    kwargs = _build_kwargs(spec=_make_spec(mcpURL=""))
+
+    await create_fn(**kwargs)
+
+    status = kwargs["patch"].status
+    assert status["phase"] == "Failed"
+    assert status["conditions"][0]["message"] == "Agent needs an MCP server or at least one skill"
+    assert len(status["conditions"]) == 1
+    mock_validate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("app.controllers.ai_agent_config._validate", new_callable=AsyncMock)
+@patch("app.controllers.ai_agent_config.load_skills")
+async def test_create_fn_reports_unresolved_skills_without_failing(mock_load_skills, mock_validate):
+    mock_load_skills.return_value = {"a": _skill("a"), "s": _skill("s", scope="supervisor")}
+    kwargs = _build_kwargs(spec=_make_spec(skills=["a", "missing", "s"]))
+
+    await create_fn(**kwargs)
+
+    status = kwargs["patch"].status
+    assert status["phase"] == "Ready"
+    skills_condition = status["conditions"][1]
+    assert skills_condition["status"] == "False"
+    assert skills_condition["message"].endswith("missing, s")

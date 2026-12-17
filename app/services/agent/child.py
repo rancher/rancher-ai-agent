@@ -23,7 +23,9 @@ from .middleware import (
     human_validation_middleware,
     cancel_human_validation_middleware,
     tool_response_overflow_middleware,
+    SkillsMiddleware,
 )
+from .skills import Skill
 from .system_prompts import SEQUENTIAL_TOOL_CALLS
 from .tool_meta import requires_human_validation
 from ..llm import get_llm_with_model
@@ -38,12 +40,22 @@ CHILD_TOOL_USE_INSTRUCTIONS = """
 * When asked to create, update, delete, or inspect a resource: call the appropriate tool in your FIRST response. Do NOT announce your intent — just do it.
 """
 
+SKILLS_ONLY_INSTRUCTIONS = """
+
+## CRITICAL — NO CLUSTER ACCESS
+* You have no tools to read or change clusters. Answer using your skills and general knowledge only.
+* When a request matches one of your skills, load it and follow its instructions.
+* NEVER claim to have checked, created, or changed any resource, and never invent cluster state.
+* If the user needs something done on a cluster, tell them so and explain how, based on your skills.
+"""
+
 
 def create_child_agent(
     llm: BaseChatModel,
     tools: list[BaseTool],
     checkpointer: Checkpointer,
     agent_config: AgentConfig,
+    skills: list[Skill] | None = None,
 ) -> CompiledStateGraph:
     """Create and compile a child agent graph using langchain create_agent with middleware.
 
@@ -73,6 +85,11 @@ def create_child_agent(
         UsageTrackingSummarizationMiddleware(model=llm, trigger=[("messages", 30), ("tokens", 30000)], keep=("messages", 15)),
         tool_response_overflow_middleware(),
     ]
+    if skills:
+        middleware.insert(1, SkillsMiddleware(skills))
+
+    # A skills-only agent has no MCP tools, so the "call tools immediately" rules don't apply.
+    tool_instructions = SKILLS_ONLY_INSTRUCTIONS if skills and not execution_tools else CHILD_TOOL_USE_INSTRUCTIONS
 
     if agent_config.llm_model_enabled and agent_config.llm_model:
         llm = get_llm_with_model(agent_config.llm_model)
@@ -80,7 +97,7 @@ def create_child_agent(
     return create_agent(
         llm,
         tools=execution_tools,
-        system_prompt=agent_config.system_prompt + CHILD_TOOL_USE_INSTRUCTIONS + SEQUENTIAL_TOOL_CALLS,
+        system_prompt=agent_config.system_prompt + tool_instructions + SEQUENTIAL_TOOL_CALLS,
         checkpointer=checkpointer,
         middleware=middleware,
     )

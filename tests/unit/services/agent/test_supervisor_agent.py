@@ -710,3 +710,38 @@ async def test_recommendation_event_not_dispatched_after_agent_switch(child_agen
 
     event_calls = [c for c in mock_dispatch.call_args_list if c[0][0] == "subagent_choice_event"]
     assert len(event_calls) == 0
+
+
+# ============================================================================
+# Skills
+# ============================================================================
+
+def _skill(name, scope="agent"):
+    from app.services.agent.skills import Skill
+    return Skill(name=name, description=f"{name} description", body="steps", scope=scope)
+
+
+def test_agent_tool_description_lists_child_skills(agent_config, mock_compiled_graph):
+    child = ChildAgent(config=agent_config, agent=mock_compiled_graph, skills=[_skill("troubleshoot-crashloop")])
+
+    tool = _create_agent_tool(child, _AgentCallCounter())
+
+    assert tool.description == (
+        "A test agent for unit tests\n\nSkills:\n- troubleshoot-crashloop: troubleshoot-crashloop description"
+    )
+    assert "steps" not in tool.description
+
+
+def test_agent_tool_description_without_skills_is_unchanged(child_agent):
+    tool = _create_agent_tool(child_agent, _AgentCallCounter())
+
+    assert tool.description == "A test agent for unit tests"
+
+
+@patch("app.services.agent.supervisor.create_agent")
+def test_create_supervisor_agent_adds_skills_middleware(mock_create_agent, mock_llm, mock_child_agents, mock_checkpointer):
+    create_supervisor_agent(mock_llm, mock_child_agents, mock_checkpointer, [_skill("upgrade", "supervisor")])
+
+    middleware = mock_create_agent.call_args[1]["middleware"]
+    assert [type(m).__name__ for m in middleware][:2] == ["MessagesHistoryMiddleware", "SkillsMiddleware"]
+    assert len(middleware) == 7

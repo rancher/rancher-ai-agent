@@ -22,8 +22,9 @@ import langgraph.types
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from langchain_core.callbacks.manager import dispatch_custom_event
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from .loader import AgentConfig
+from .skills import Skill, format_skill_list
 from .system_prompts import SUPERVISOR_PROMPT
 from .middleware import (
     INTERRUPT_CANCEL_MESSAGE,
@@ -33,6 +34,7 @@ from .middleware import (
     inject_additional_kwargs_middleware,
     ui_tools_middleware,
     tool_response_overflow_middleware,
+    SkillsMiddleware,
 )
 from ._constants import NeedsOauth2
 
@@ -44,10 +46,21 @@ class ChildAgent:
     Attributes:
         config: Agent configuration with name, description, and other metadata
         agent: The compiled LangGraph agent that handles the actual work
+        skills: Skills of the child agent; only their names and descriptions are
+            shown to the supervisor/planner, to help routing.
     """
     config: AgentConfig
     agent: CompiledStateGraph
     needs_oauth2: bool = False
+    skills: list[Skill] = field(default_factory=list)
+
+
+def describe_child_agent(child_agent: "ChildAgent") -> str:
+    """Return the child agent description, followed by its skill names and descriptions."""
+    description = child_agent.config.description or f"Specialized agent '{child_agent.config.name}'"
+    if child_agent.skills:
+        description += "\n\nSkills:\n" + format_skill_list(child_agent.skills)
+    return description
 
 
 class _AgentCallCounter:
@@ -114,6 +127,7 @@ def create_supervisor_agent(
     llm: BaseChatModel,
     child_agents: list[ChildAgent],
     checkpointer: Checkpointer,
+    skills: list[Skill] | None = None,
 ) -> CompiledStateGraph:
     """
     Creates a supervisor agent that coordinates multiple child agents as tools.
@@ -126,6 +140,7 @@ def create_supervisor_agent(
         llm: The language model instance to use for the supervisor agent.
         child_agents: List of child agents read from AIAgentConfig CRDs.
         checkpointer: Checkpointer for persisting agent state.
+        skills: Supervisor-scoped (orchestration) skills.
 
     Returns:
         A compiled LangGraph StateGraph ready to be invoked.
@@ -138,20 +153,24 @@ def create_supervisor_agent(
         [t.name for t in agent_tools],
     )
 
+    middleware = [
+        MessagesHistoryMiddleware(),
+        cancel_human_validation_middleware(),
+        inject_additional_kwargs_middleware(),
+        ui_tools_middleware(llm),
+        UsageTrackingSummarizationMiddleware(model=llm, trigger=[("messages", 30), ("tokens", 30000)], keep=("messages", 15)),
+        tool_response_overflow_middleware(),
+    ]
+    if skills:
+        middleware.insert(1, SkillsMiddleware(skills))
+
     return create_agent(
         llm,
         tools=agent_tools,
         system_prompt=SUPERVISOR_PROMPT,
         checkpointer=checkpointer,
         name="supervisor",
-        middleware=[
-            MessagesHistoryMiddleware(),
-            cancel_human_validation_middleware(),
-            inject_additional_kwargs_middleware(),
-            ui_tools_middleware(llm),
-            UsageTrackingSummarizationMiddleware(model=llm, trigger=[("messages", 30), ("tokens", 30000)], keep=("messages", 15)),
-            tool_response_overflow_middleware(),
-        ],
+        middleware=middleware,
     )
 
 def _build_child_config(agent_name: str) -> RunnableConfig:
@@ -370,7 +389,7 @@ def _create_agent_tool(child_agent: ChildAgent, call_counter: _AgentCallCounter)
     return StructuredTool.from_function(
         coroutine=_invoke,
         name=agent_name,
-        description=child_agent.config.description or f"Specialized agent '{agent_name}'",
+        description=describe_child_agent(child_agent),
         response_format="content_and_artifact",
     )
 

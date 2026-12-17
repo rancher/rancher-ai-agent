@@ -75,6 +75,12 @@ rules:
 - apiGroups: ["ai.cattle.io"]
   resources: ["aiagentconfigs/status"]
   verbs: ["get", "update", "patch"]
+- apiGroups: ["ai.cattle.io"]
+  resources: ["aiagentskills"]
+  verbs: ["list", "get", "watch"]
+- apiGroups: ["ai.cattle.io"]
+  resources: ["aiagentskills/status"]
+  verbs: ["get", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

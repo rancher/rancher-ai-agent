@@ -28,7 +28,8 @@ from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph, Checkpointer
 
 from ....constants import CONTEXT_PARAMETERS_SUFFIX
-from ..supervisor import ChildAgent, _AgentCallCounter
+from ..supervisor import ChildAgent, _AgentCallCounter, describe_child_agent
+from ..skills import Skill
 from ..middleware import (
     _dispatch_ui_tools_event,
     UsageTrackingSummarizationMiddleware,
@@ -44,6 +45,8 @@ from .prompts import (
     PLAN_FAILED_REPLY,
     PLANNER_CANCEL_SUFFIX,
     PLANNER_FEEDBACK_SUFFIX,
+    PLANNER_PROCEDURE,
+    PLANNER_PROCEDURES_SECTION,
     PLANNER_PROMPT,
     PLANNER_RETRY_SUFFIX,
     REDUCER_PROMPT,
@@ -129,6 +132,7 @@ def create_planner_agent(
     llm: BaseChatModel,
     child_agents: list[ChildAgent],
     checkpointer: Checkpointer,
+    skills: list[Skill] | None = None,
 ) -> CompiledStateGraph:
     """Create a planner agent that plans, delegates, and reduces child agent work.
 
@@ -136,14 +140,16 @@ def create_planner_agent(
         llm: The language model to use for planning and reducing.
         child_agents: A list of child agents that the planner can delegate tasks to.
         checkpointer: A checkpointer to manage state persistence.
+        skills: Supervisor-scoped (orchestration) skills. The planner has no tool loop,
+            so their full instructions are included in the planning prompt.
 
     Returns:
         A compiled state graph representing the planner agent.
     """
     agents_by_name = {child.config.name: child for child in child_agents}
     agents_description = "\n".join(
-        f"- {child.config.name}: {child.config.description}" for child in child_agents
-    )
+        f"- {child.config.name}: {describe_child_agent(child)}" for child in child_agents
+    ) + _format_procedures(skills or [])
     call_counter = _AgentCallCounter()
 
     # Summarizes the planner's own ``messages`` channel, which holds every turn (direct
@@ -445,6 +451,29 @@ def create_planner_agent(
     graph.add_edge("summarize", END)
 
     return graph.compile(checkpointer=checkpointer)
+
+
+# Upper bound of the orchestration procedures included in the planner prompt.
+MAX_PROCEDURES_CHARS = 20000
+
+
+def _format_procedures(skills: list[Skill]) -> str:
+    """Return the planner prompt section with the supervisor skills, or "" when there are none."""
+    procedures: list[str] = []
+    total = 0
+    for skill in skills:
+        text = PLANNER_PROCEDURE.format(name=skill.name, description=skill.description, body=skill.body)
+        if total + len(text) > MAX_PROCEDURES_CHARS:
+            logging.warning(
+                f"Orchestration procedures exceed {MAX_PROCEDURES_CHARS} characters, "
+                f"skipping skill '{skill.name}' and the following ones"
+            )
+            break
+        procedures.append(text)
+        total += len(text)
+    if not procedures:
+        return ""
+    return PLANNER_PROCEDURES_SECTION.format(procedures="\n\n".join(procedures))
 
 
 def _reject_plan(subtasks: list[dict], history_message: str) -> dict:

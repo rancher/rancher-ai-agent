@@ -1165,3 +1165,54 @@ class TestStoppedPlanEvent:
     ])
     def test_nothing_to_report(self, subtasks):
         assert format_stopped_plan_event(subtasks) is None
+
+
+# ============================================================================
+# Skills
+# ============================================================================
+
+class TestPlannerSkills:
+    @staticmethod
+    def _skill(name, scope="supervisor", body="1) ask rancher\n2) ask fleet"):
+        from app.services.agent.skills import Skill
+        return Skill(name=name, description=f"{name} description", body=body, scope=scope)
+
+    def test_format_procedures_empty_without_skills(self):
+        from app.services.agent.planner.agent import _format_procedures
+
+        assert _format_procedures([]) == ""
+
+    def test_format_procedures_includes_full_skill(self):
+        from app.services.agent.planner.agent import _format_procedures
+
+        text = _format_procedures([self._skill("upgrade-readiness")])
+
+        assert "Orchestration procedures" in text
+        assert "### upgrade-readiness\nupgrade-readiness description\n\n1) ask rancher\n2) ask fleet" in text
+
+    def test_format_procedures_is_capped(self):
+        from app.services.agent.planner.agent import MAX_PROCEDURES_CHARS, _format_procedures
+
+        big = "x" * (MAX_PROCEDURES_CHARS // 2)
+        text = _format_procedures([self._skill("a", body=big), self._skill("b", body=big), self._skill("c")])
+
+        assert "### a" in text
+        assert "### b" not in text
+        assert "### c" not in text
+
+    @pytest.mark.asyncio
+    async def test_planner_prompt_lists_child_skills_and_procedures(self):
+        llm = _mock_llm(structured_response={"raw": None, "parsed": Plan(reply="Hi!"), "parsing_error": None})
+        config = MagicMock()
+        config.name = "rancher"
+        config.description = "Rancher agent"
+        child = ChildAgent(config=config, agent=MagicMock(), skills=[self._skill("troubleshoot-crashloop", scope="agent")])
+        graph = create_planner_agent(llm, [child], InMemorySaver(), [self._skill("upgrade-readiness")])
+
+        await graph.ainvoke({"messages": [HumanMessage(content="hello")]}, {"configurable": {"thread_id": "t"}})
+
+        system = llm.with_structured_output.return_value.ainvoke.call_args.args[0][0].content
+        assert "- rancher: Rancher agent\n\nSkills:\n- troubleshoot-crashloop: troubleshoot-crashloop description" in system
+        assert "### upgrade-readiness" in system
+        # Child skill bodies are never shown to the planner.
+        assert system.count("1) ask rancher") == 1

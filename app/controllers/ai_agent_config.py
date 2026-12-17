@@ -14,6 +14,7 @@ import httpx2
 from kopf._cogs.configs.configuration import ScanningSettings, PostingSettings
 from datetime import datetime, timezone
 from ..services.agent.loader import AgentConfig, AuthenticationType, CABundleRef
+from ..services.agent.skills import load_skills
 from ..services.agent.factory import create_mcp_client, needs_oauth2_login
 from ..services.agent._constants import NeedsOauth2
 from ..services.oauth2.client import OAuthClientManager
@@ -140,7 +141,7 @@ def create_kopf_manager() -> KopfManager:
     logging.info("KopfManager created")
     return manager
 
-def _set_status(patch, is_ready: bool, reason: str, message: str):
+def _set_status(patch, is_ready: bool, reason: str, message: str, extra_conditions: list[dict] | None = None):
     """
     Update the status of an AIAgentConfig resource.
     
@@ -151,6 +152,7 @@ def _set_status(patch, is_ready: bool, reason: str, message: str):
         is_ready: Whether the agent configuration is ready
         reason: Short reason code for the status (e.g., 'ConfigurationSucceeded')
         message: Detailed message explaining the status
+        extra_conditions: Additional conditions to set next to Ready (e.g. SkillsResolved)
     """
     patch.status['conditions'] = [{
         'type': 'Ready',
@@ -158,7 +160,7 @@ def _set_status(patch, is_ready: bool, reason: str, message: str):
         'reason': reason,
         'message': message,
         'lastTransitionTime': datetime.now(timezone.utc).isoformat()
-    }]
+    }, *(extra_conditions or [])]
     patch.status['phase'] = 'Ready' if is_ready else 'Failed'
 
 
@@ -242,14 +244,26 @@ async def create_fn(spec, name, namespace, logger, patch, retry, **kwargs):
         authentication=spec.get('authenticationType', ''),
         authentication_secret=spec.get('authenticationSecret', ''),
         ca_bundle_ref=CABundleRef(**spec["caBundleRef"]) if spec.get("caBundleRef") else None,
+        skills=spec.get('skills') or [],
     )
+
+    skills_condition = await _skills_condition(agent_config.skills)
+
+    # MCP is optional for agents with skills (skills-only agents).
+    if not agent_config.mcp_url:
+        if agent_config.skills:
+            _set_status(patch, True, 'ConfigurationSucceeded', 'Skills-only agent (no MCP server)', skills_condition)
+        else:
+            _set_status(patch, False, 'ConfigurationFailed', 'Agent needs an MCP server or at least one skill', skills_condition)
+        return
+
     try:
         # Validate the configuration by testing MCP server connection
         await _validate(agent_config)
-        _set_status(patch, True, 'ConfigurationSucceeded', 'AI Agent configuration successful')
+        _set_status(patch, True, 'ConfigurationSucceeded', 'AI Agent configuration successful', skills_condition)
 
     except NeedsOauth2:
-        _set_status(patch, True, 'ConfigurationSucceeded', 'Needs OAuth2 authentication')
+        _set_status(patch, True, 'ConfigurationSucceeded', 'Needs OAuth2 authentication', skills_condition)
         _register_oauth_client(agent_config, logger)
         return
 
@@ -258,7 +272,7 @@ async def create_fn(spec, name, namespace, logger, patch, retry, **kwargs):
         error_msg = f"Failed to load MCP tools: {error_message}"
 
         # Update status to reflect the failure
-        _set_status(patch, False, 'ConfigurationFailed', error_msg)
+        _set_status(patch, False, 'ConfigurationFailed', error_msg, skills_condition)
         logger.warning(error_msg)
 
         # If any of the errors is transient, retry with exponential backoff
@@ -274,6 +288,32 @@ async def create_fn(spec, name, namespace, logger, patch, retry, **kwargs):
             )
 
         raise kopf.PermanentError(f"Failed to load MCP tools for agent {name}: {error_message}")
+
+async def _skills_condition(skill_names: list[str]) -> list[dict]:
+    """
+    Return a SkillsResolved condition for the skills referenced by an agent.
+
+    Missing, disabled, invalid or supervisor-scoped skills are reported as a warning
+    condition; they don't fail the agent. No condition is returned when the agent has no skills.
+    """
+    if not skill_names:
+        return []
+
+    skills = await asyncio.to_thread(load_skills)
+    unresolved = [n for n in skill_names if n not in skills or skills[n].scope != "agent"]
+    resolved = not unresolved
+    return [{
+        'type': 'SkillsResolved',
+        'status': 'True' if resolved else 'False',
+        'reason': 'SkillsFound' if resolved else 'SkillsNotFound',
+        'message': (
+            'All skills found'
+            if resolved
+            else f"Skills not found, disabled, invalid or not agent-scoped: {', '.join(unresolved)}"
+        ),
+        'lastTransitionTime': datetime.now(timezone.utc).isoformat(),
+    }]
+
 
 def _register_oauth_client(agent_config: AgentConfig, logger) -> None:
     """

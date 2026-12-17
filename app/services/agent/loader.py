@@ -178,6 +178,7 @@ class AgentConfig(BaseModel):
     human_validation_tools: list[str] = []
     llm_model: Optional[str] = None
     llm_model_enabled: bool = False
+    skills: list[str] = []
     ready: bool = False
 
 
@@ -332,6 +333,7 @@ def _crd_to_agent_config(crd_obj: dict) -> AgentConfig:
         human_validation_tools=human_validation_tools,
         llm_model=spec.get("llmModel", None),
         llm_model_enabled=spec.get("llmModelEnabled", False),
+        skills=spec.get("skills") or [],
         ready=status.get("phase", "Failed") == "Ready"
     )
 

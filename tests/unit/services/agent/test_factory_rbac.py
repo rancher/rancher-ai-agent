@@ -18,8 +18,15 @@ def _agent(name: str) -> AgentConfig:
         displayName=name,
         description=name,
         system_prompt="prompt",
-        mcp_url="",
+        mcp_url="http://mcp:8080",
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_skills():
+    """Don't read AIAgentSkills from a cluster."""
+    with patch("app.services.agent.factory.load_skills", return_value={}):
+        yield
 
 
 def _websocket():

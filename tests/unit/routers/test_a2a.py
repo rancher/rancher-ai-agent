@@ -100,32 +100,20 @@ def test_extended_card_offers_oauth_too(enabled):
     assert "rancherOAuth" in response.json()["result"]["securitySchemes"]
 
 
-def test_the_rancher_url_falls_back_to_the_cluster_setting(enabled, monkeypatch):
+def test_a2a_stays_off_without_a_rancher_url(enabled, monkeypatch, caplog):
     monkeypatch.delenv("RANCHER_URL")
 
-    with patch("app.routers.a2a.load_cluster_rancher_url", return_value="https://internal.example.com"):
-        card = _client().get(CARD_PATH).json()
+    with caplog.at_level("WARNING"):
+        response = _client().get(CARD_PATH)
 
-    flow = card["securitySchemes"]["rancherOAuth"]["oauth2SecurityScheme"]["flows"]["authorizationCode"]
-    assert flow["authorizationUrl"] == "https://internal.example.com/oidc/authorize"
-
-
-def test_card_only_offers_a_bearer_token_when_the_rancher_url_is_unknown(enabled, monkeypatch):
-    monkeypatch.delenv("RANCHER_URL")
-
-    with patch("app.routers.a2a.load_cluster_rancher_url", return_value=None):
-        card = _client().get(CARD_PATH).json()
-
-    assert list(card["securitySchemes"]) == ["rancherToken"]
+    assert response.status_code == 404
+    assert "RANCHER_URL" in caplog.text
 
 
-def test_mounting_does_not_look_up_the_rancher_url_in_the_cluster(enabled, monkeypatch):
-    monkeypatch.delenv("RANCHER_URL")
+def test_a_blank_rancher_url_counts_as_unset(enabled, monkeypatch):
+    monkeypatch.setenv("RANCHER_URL", "  ")
 
-    with patch("app.routers.a2a.load_cluster_rancher_url", return_value=None) as load:
-        mount_a2a(FastAPI())
-
-    load.assert_not_called()
+    assert _client().get(CARD_PATH).status_code == 404
 
 
 def _agent(name: str) -> AgentConfig:

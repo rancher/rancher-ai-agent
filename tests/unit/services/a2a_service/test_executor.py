@@ -216,6 +216,29 @@ def test_runs_have_no_callbacks_when_tracing_is_off(harness):
     assert "callbacks" not in config
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED"])
+async def test_a_message_queued_on_a_finished_task_does_not_run_the_graph(state, caplog):
+    executor, build, queue = _executor_with_build()
+
+    with caplog.at_level("WARNING"):
+        await executor.execute(_queued_context(state), queue)
+
+    build.assert_not_awaited()
+    queue.enqueue_event.assert_not_awaited()
+    assert "t-1" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["TASK_STATE_INPUT_REQUIRED", "TASK_STATE_AUTH_REQUIRED", "TASK_STATE_WORKING"])
+async def test_a_message_on_a_task_that_can_continue_still_runs(state):
+    executor, build, queue = _executor_with_build()
+
+    await executor.execute(_queued_context(state), queue)
+
+    build.assert_awaited_once()
+
+
 def test_an_error_with_a_status_code_fails_the_task_with_that_code(harness):
     class ModelError(Exception):
         status_code = 404
@@ -432,3 +455,35 @@ async def _cancel_running_task(close_side_effect=None, events=()):
             await run
 
     return graph, close, record
+
+
+def _executor_with_build():
+    from unittest.mock import MagicMock
+
+    from app.services.a2a.executor import LizExecutor
+
+    build = AsyncMock(return_value=(FakeGraph(), [{"name": "rancher", "status": "active"}]))
+    return LizExecutor(get_llm=lambda: MagicMock(), build=build), build, MagicMock(enqueue_event=AsyncMock())
+
+
+def _queued_context(state: str):
+    """A request for task t-1, which is in ``state`` by the time the executor gets to it."""
+    from unittest.mock import MagicMock
+
+    from a2a.server.agent_execution import RequestContext
+    from a2a.server.context import ServerCallContext
+    from a2a.types import Message, Part, Role, SendMessageRequest, Task, TaskState, TaskStatus
+
+    connection = MagicMock()
+    connection.app.memory_manager.can_access_thread = AsyncMock(return_value=True)
+    task = Task(id="t-1", context_id="ctx-1", status=TaskStatus(state=TaskState.Value(state)))
+    return RequestContext(
+        call_context=ServerCallContext(state={"connection": connection, "user_id": "u-1"}),
+        request=SendMessageRequest(message=Message(
+            message_id="m-2", role=Role.ROLE_USER, parts=[Part(text="list the users")],
+            task_id="t-1", context_id="ctx-1",
+        )),
+        task_id="t-1",
+        context_id="ctx-1",
+        task=task,
+    )

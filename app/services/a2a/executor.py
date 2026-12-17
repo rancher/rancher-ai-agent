@@ -17,7 +17,8 @@ from a2a.server.events import EventQueue
 from a2a.server.routes import DefaultServerCallContextBuilder
 from a2a.server.tasks import TaskUpdater
 from a2a.helpers.proto_helpers import new_task_from_user_message
-from a2a.types import Message, Part
+from a2a.types import Message, Part, TaskState
+from a2a.utils.constants import TERMINAL_TASK_STATES
 from fastapi import Request
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
@@ -67,6 +68,17 @@ class LizExecutor(AgentExecutor):
         connection: HTTPConnection = context.call_context.state["connection"]
         user_id: str = context.call_context.state["user_id"]
         updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+
+        # A message sent to a task that is still running is queued by the SDK and reaches us
+        # once that task has finished. A finished task takes no more output, so running the
+        # graph would use the agent's tools (with their side effects) for a reply nobody sees.
+        if context.current_task and context.current_task.status.state in TERMINAL_TASK_STATES:
+            logging.warning(
+                "A2A task %s is already %s; not running the message sent to it. "
+                "Clients should send follow-ups without a taskId unless the task is waiting for input.",
+                context.task_id, TaskState.Name(context.current_task.status.state),
+            )
+            return
 
         if not context.current_task:
             await event_queue.enqueue_event(new_task_from_user_message(context.message))

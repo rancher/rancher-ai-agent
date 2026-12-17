@@ -1,4 +1,3 @@
-import os
 import uuid
 import logging
 import json
@@ -12,6 +11,7 @@ from ..services.agent.factory import build_agent, reload_agent_tools
 from ..services.agent.loader import load_agent_configs
 from ..services.agent.supervisor import SupervisorGraph
 from ..services.agent.planner import format_stopped_plan_event
+from ..services.agent.tracing import tracing_callbacks
 from ..services.oauth2 import handle_oauth_authentication
 from ..services.oauth2.models import OAuth2Canceled
 from dataclasses import dataclass
@@ -19,7 +19,6 @@ from fastapi import APIRouter
 from fastapi import  WebSocket, WebSocketDisconnect, Depends, status
 from starlette.websockets import WebSocketState
 from langgraph.graph.state import CompiledStateGraph
-from langfuse.langchain import CallbackHandler
 from langchain_core.language_models.llms import BaseLanguageModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
@@ -29,6 +28,9 @@ from ..services.agent.stopped_run import (
     patch_tool_result as _patch_tool_result,
     close_stopped_thread as _close_stopped_thread,
     close_stopped_run as _close_stopped_run,
+    record_stopped_in_history as _record_stopped_in_history,
+    manual_stop_reason as _manual_stop_reason,
+    has_waiting_plan as _has_waiting_plan,
     STOPPED_PLANNER_STATE as _STOPPED_PLANNER_STATE,
 )
 from ..services.agent.streaming import (
@@ -128,9 +130,8 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str = None, llm: B
         },
     }
 
-    if os.environ.get("LANGFUSE_SECRET_KEY") and os.environ.get("LANGFUSE_PUBLIC_KEY") and os.environ.get("LANGFUSE_HOST"):
-        langfuse_handler = CallbackHandler()
-        base_config["callbacks"] = [langfuse_handler]
+    if callbacks := tracing_callbacks():
+        base_config["callbacks"] = callbacks
 
     # While an execution runs, _call_agent reads the socket to detect a new message.
     # If one arrives, the run is cancelled and that already-read message is returned
@@ -269,12 +270,7 @@ async def _cancel_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, conf
     Returns:
         True if a plan was cancelled and a ``<message>`` was opened (the caller closes it).
     """
-    if not isinstance(agent, SupervisorGraph):
-        return False
-    state = await agent.aget_state(config=config)
-    if not state or not state.values.get("subtasks"):
-        return False
-    if not (state.interrupts or state.values.get("awaiting_input")):
+    if not await _has_waiting_plan(agent, config):
         return False
 
     await websocket.send_text("<message>")
@@ -284,48 +280,6 @@ async def _cancel_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, conf
     await websocket.send_text(_build_stop_reply(STOP_REASON_PLANNING_MANUAL))
 
     return True
-
-
-async def _record_stopped_in_history(agent: CompiledStateGraph, config: dict, partial_text: str, reason: str) -> None:
-    """
-    Record a stopped execution in ``messages_history`` so it shows up in the chat history.
-
-    Cancelling a run skips the MessagesHistoryMiddleware hooks, so the user's
-    message may be missing from the history and the partial answer is lost.
-    This adds the request's HumanMessage (if missing) and an AIMessage with the
-    partial streamed text flagged with ``stopped=<reason>``. Only ``messages_history``
-    is updated, so the stopped turn is not sent back to the LLM.
-    """
-    state = await agent.aget_state(config=config)
-    if not state:
-        return
-
-    # messages_history is a LastValue channel: the full list must be written.
-    history = list(state.values.get("messages_history", []))
-    history_ids = {getattr(m, "id", None) for m in history}
-
-    request_id = config["configurable"].get("request_id")
-    for msg in state.values.get("messages", []):
-        if (
-            isinstance(msg, HumanMessage)
-            and msg.additional_kwargs.get("request_id") == request_id
-            and msg.id not in history_ids
-        ):
-            history.append(msg)
-
-    # A single stored message yields up to two rows in the memory endpoint (partial text, then
-    # an empty "stopped" marker). See MemoryManager.fetch_messages in services/memory.py. Keep both in sync.
-    history.append(
-        AIMessage(
-            content=partial_text,
-            additional_kwargs={
-                "stopped": reason,
-                "created_at": datetime.now().isoformat(),
-                "request_metadata": config["configurable"].get("request_metadata", {}),
-            },
-        )
-    )
-    await agent.aupdate_state(config=config, values={"messages_history": history})
 
 
 async def _call_agent(
@@ -392,15 +346,7 @@ async def _call_agent(
         
         # Check for plan in progress BEFORE clearing state
         is_user_stop = STOP_TAG in (_parse_websocket_request(message).tags or [])
-        reason = STOP_REASON_MESSAGE_MANUAL
-        if is_user_stop:
-            # Only use planning-stop if there's an actual plan with subtasks in progress
-            if isinstance(agent, SupervisorGraph):
-                state = await agent.aget_state(config=config)
-                if state and state.values.get("subtasks"):
-                    reason = STOP_REASON_PLANNING_MANUAL
-        else:
-            reason = STOP_REASON_NEW_REQUEST
+        reason = await _manual_stop_reason(agent, config) if is_user_stop else STOP_REASON_NEW_REQUEST
         
         await _close_stopped_run(agent, config)
         await _record_stopped_in_history(agent, config, "".join(partial_text), reason)

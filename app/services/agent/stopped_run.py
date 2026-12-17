@@ -7,10 +7,15 @@ Shared by every transport adapter (WebSocket, A2A).
 import uuid
 from datetime import datetime
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.graph.state import CompiledStateGraph
 
-from ...constants import STOP_CANCEL_REPLY, STOP_CONTEXT_REPLY
+from ...constants import (
+    STOP_CANCEL_REPLY,
+    STOP_CONTEXT_REPLY,
+    STOP_REASON_MESSAGE_MANUAL,
+    STOP_REASON_PLANNING_MANUAL,
+)
 from .supervisor import SupervisorGraph
 
 
@@ -104,3 +109,71 @@ async def close_stopped_run(agent: CompiledStateGraph | SupervisorGraph, config:
                 "configurable": {**config["configurable"], "thread_id": f"{thread_id}::{namespace}::{name}"},
             }
             await close_stopped_thread(child.agent, child_config, force)
+
+
+async def manual_stop_reason(agent: CompiledStateGraph | SupervisorGraph, config: dict) -> str:
+    """
+    The reason to record when the user stops a run: a planning stop if a plan with
+    subtasks is in progress, else a plain message stop. Call it before the run is closed,
+    which clears the plan.
+    """
+    if isinstance(agent, SupervisorGraph):
+        state = await agent.aget_state(config=config)
+        if state and state.values.get("subtasks"):
+            return STOP_REASON_PLANNING_MANUAL
+    return STOP_REASON_MESSAGE_MANUAL
+
+
+async def has_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, config: dict) -> bool:
+    """
+    Whether a plan is waiting for the user: on an interrupt (plan approval or a child
+    agent's confirmation), or for the answer to a question asked by a subtask.
+    """
+    if not isinstance(agent, SupervisorGraph):
+        return False
+    state = await agent.aget_state(config=config)
+    if not state or not state.values.get("subtasks"):
+        return False
+    return bool(state.interrupts or state.values.get("awaiting_input"))
+
+
+async def record_stopped_in_history(agent: CompiledStateGraph, config: dict, partial_text: str, reason: str) -> None:
+    """
+    Record a stopped execution in ``messages_history`` so it shows up in the chat history.
+
+    Cancelling a run skips the MessagesHistoryMiddleware hooks, so the user's
+    message may be missing from the history and the partial answer is lost.
+    This adds the request's HumanMessage (if missing) and an AIMessage with the
+    partial streamed text flagged with ``stopped=<reason>``. Only ``messages_history``
+    is updated, so the stopped turn is not sent back to the LLM.
+    """
+    state = await agent.aget_state(config=config)
+    if not state:
+        return
+
+    # messages_history is a LastValue channel: the full list must be written.
+    history = list(state.values.get("messages_history", []))
+    history_ids = {getattr(m, "id", None) for m in history}
+
+    request_id = config["configurable"].get("request_id")
+    for msg in state.values.get("messages", []):
+        if (
+            isinstance(msg, HumanMessage)
+            and msg.additional_kwargs.get("request_id") == request_id
+            and msg.id not in history_ids
+        ):
+            history.append(msg)
+
+    # A single stored message yields up to two rows in the memory endpoint (partial text, then
+    # an empty "stopped" marker). See MemoryManager.fetch_messages in services/memory.py. Keep both in sync.
+    history.append(
+        AIMessage(
+            content=partial_text,
+            additional_kwargs={
+                "stopped": reason,
+                "created_at": datetime.now().isoformat(),
+                "request_metadata": config["configurable"].get("request_metadata", {}),
+            },
+        )
+    )
+    await agent.aupdate_state(config=config, values={"messages_history": history})

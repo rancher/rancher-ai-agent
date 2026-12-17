@@ -89,6 +89,42 @@ def extract_interrupt_value(stream: dict) -> str | None:
         return value or None
     return json.dumps(value)
     
+# Custom events whose payload is plain text meant for the person reading the answer.
+# The planner sends these instead of streaming them, because its LLM calls are tagged
+# ``no-stream``. Other custom events (plan progress, sub-agent calls, UI tools) are
+# markup for a particular client and are left to the adapter to interpret.
+_TEXT_EVENTS = {"planner-direct-reply", "planner-plan-changes"}
+_ERROR_EVENT = "planner-error"
+
+
+def extract_custom_event_text(stream: dict) -> str | None:
+    """
+    Extracts the text a custom event carries for the reader, if any.
+
+    Returns the text of a planner direct reply, the explanation of plan changes,
+    or the message of a planner error, and None for every other custom event.
+    """
+    name = stream.get("name")
+    data = stream.get("data")
+    if not isinstance(data, str) or not data:
+        return None
+    if name in _TEXT_EVENTS:
+        return data
+    if name == _ERROR_EVENT:
+        return _error_message(data)
+    return None
+
+
+def _error_message(data: str) -> str | None:
+    """The message inside an ``<error>{"message": ...}</error>`` payload."""
+    body = data.removeprefix("<error>").removesuffix("</error>")
+    try:
+        message = json.loads(body).get("message")
+    except (json.JSONDecodeError, AttributeError):
+        return None
+    return message if isinstance(message, str) and message else None
+
+
 def extract_text_from_chunk_content(chunk_content: Any) -> str:
     """
     Extracts the text content from a chunk received from the LLM.

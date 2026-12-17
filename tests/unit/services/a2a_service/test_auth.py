@@ -65,6 +65,12 @@ def test_paths_outside_the_prefix_are_not_authenticated():
     assert client.get("/other").status_code == 200
 
 
+def test_a_path_that_only_starts_like_the_prefix_is_not_protected():
+    client, _ = _client({})
+
+    assert client.post(PREFIX + "-other").status_code == 200
+
+
 def _client(valid_tokens: dict[str, str]):
     """An app whose resolver accepts ``valid_tokens`` (R_SESS value -> user id)."""
     seen = {}
@@ -81,6 +87,7 @@ def _client(valid_tokens: dict[str, str]):
         Route(PREFIX, endpoint, methods=["POST"]),
         Route("/.well-known/agent-card.json", endpoint),
         Route("/other", endpoint),
+        Route(PREFIX + "-other", endpoint, methods=["POST"]),
     ])
     app.add_middleware(A2AAuthMiddleware, path_prefix=PREFIX, resolve_user=resolve_user)
     return TestClient(app), seen

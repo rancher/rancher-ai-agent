@@ -1,4 +1,5 @@
 """Harness running the real A2A SDK handler around a fake LangGraph agent."""
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,6 +25,10 @@ def text_event(text: str) -> dict:
         "metadata": {},
         "data": {"chunk": AIMessageChunk(content=text)},
     }
+
+
+def custom_event(name: str, data) -> dict:
+    return {"event": "on_custom_event", "name": name, "data": data}
 
 
 def interrupt_event(value) -> dict:
@@ -89,11 +94,8 @@ class A2AHarness:
         }
         return self.client.post(A2A_PATH, json=body, headers=VERSION).json()
 
-
     def send_streaming(self, text: str, **message_fields) -> list[dict]:
         """The decoded server-sent events of a SendStreamingMessage call."""
-        import json
-
         body = {
             "jsonrpc": "2.0",
             "id": 1,

@@ -17,8 +17,8 @@ from google.protobuf.json_format import MessageToJson
 
 from ..services.a2a.auth import A2AAuthMiddleware
 from ..services.a2a.card import A2A_PATH, build_agent_card, build_public_card
-from ..services.a2a.store import create_task_store
 from ..services.a2a.executor import LizExecutor, RancherCallContextBuilder
+from ..services.a2a.store import create_task_store
 from ..services.agent.factory import _load_agents_for_user as load_agents_for_user
 from ..services.auth import _load_rancher_url as load_cluster_rancher_url
 from ..services.auth import get_user_id_from_token

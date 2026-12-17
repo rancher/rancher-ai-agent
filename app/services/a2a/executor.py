@@ -23,13 +23,21 @@ from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 from starlette.requests import HTTPConnection
 
+from ...constants import STOP_REASON_PLANNING_MANUAL
 from ...dependencies import get_llm
 from ..agent._constants import NeedsOauth2, NoAgentAvailableError
 from ..agent.factory import build_agent
-from ..agent.stopped_run import close_stopped_run
+from ..agent.stopped_run import (
+    close_stopped_run,
+    has_waiting_plan,
+    manual_stop_reason,
+    record_stopped_in_history,
+)
 from ..agent.supervisor import SupervisorGraph
+from ..agent.tracing import tracing_callbacks
 from ..llm import LLMNotConfiguredError
 from ..agent.streaming import (
+    extract_custom_event_text,
     extract_interrupt_value,
     extract_streaming_text,
     should_stream_text,
@@ -70,7 +78,9 @@ class LizExecutor(AgentExecutor):
             logging.error("A2A task %s failed", context.task_id, exc_info=True)
             await updater.failed(_text(updater, _failure_message(e)))
 
-    async def _run(self, context: RequestContext, connection: HTTPConnection, user_id: str, updater: TaskUpdater) -> None:
+    async def _run(
+        self, context: RequestContext, connection: HTTPConnection, user_id: str, updater: TaskUpdater
+    ) -> None:
         if not await connection.app.memory_manager.can_access_thread(context.context_id, user_id):
             await updater.failed(_text(updater, "You do not have access to this conversation."))
             return
@@ -101,56 +111,95 @@ class LizExecutor(AgentExecutor):
         if (await graph.aget_state(config=config)).interrupts:
             resume = context.current_task is not None
             if not resume:
+                plan_was_waiting = await has_waiting_plan(graph, config)
                 await close_stopped_run(graph, config, force=True)
+                if plan_was_waiting:
+                    await _record_stopped(graph, config, "", STOP_REASON_PLANNING_MANUAL)
         input_data = _build_input(config, context.get_user_input(), resume)
 
+        partial_text: list[str] = []
         try:
-            interrupted = await _stream(graph, input_data, config, updater)
+            interrupted = await _stream(graph, input_data, config, updater, partial_text)
         except NeedsOauth2 as e:
             await updater.requires_auth(_text(updater, _auth_message(e.agent_cfg.name)))
             return
         except asyncio.CancelledError:
             # Cancelled mid-run (e.g. by CancelTask): leave the thread valid for the next turn.
-            await _close_cancelled_run(graph, config)
+            await _close_cancelled_run(graph, config, "".join(partial_text))
+            raise
+        except Exception:
+            # A failed tool call can leave the thread without its result, which would break the next turn.
+            await _close_unfinished_run(graph, config)
             raise
 
         if not interrupted:
             await updater.complete()
 
-
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         await TaskUpdater(event_queue, context.task_id, context.context_id).cancel()
 
 
-async def _stream(graph, input_data, config, updater: TaskUpdater) -> bool:
-    """Forward the graph's events to the task. Returns True if it stopped on an interrupt."""
+async def _stream(
+    graph, input_data, config, updater: TaskUpdater, partial_text: list[str] | None = None
+) -> bool:
+    """Forward the graph's events to the task. Returns True if it stopped on an interrupt.
+
+    If the graph fails part-way, the artifact of any text already sent is closed
+    before the error propagates, so the caller is not left with an unfinished one.
+    ``partial_text`` collects the text of the LLM call in progress; it is cleared when the
+    call ends, since the middleware has stored the response by then, so it only holds
+    text that would be lost if the run were cancelled.
+    """
     sent_text = False
-    async for stream in graph.astream_events(
-        input_data, config=config, stream_mode=["updates", "messages", "custom", "events"]
-    ):
-        event = stream["event"]
-        if event == "on_chat_model_stream" and should_stream_text(stream):
-            if text := extract_streaming_text(stream):
-                await updater.add_artifact(
-                    [Part(text=text)], artifact_id=ARTIFACT_ID, append=sent_text
-                )
-                sent_text = True
-        elif event == "on_chain_stream":
-            if prompt := extract_interrupt_value(stream):
-                if sent_text:
+    try:
+        async for stream in graph.astream_events(
+            input_data, config=config, stream_mode=["updates", "messages", "custom", "events"]
+        ):
+            event = stream["event"]
+            if event == "on_chat_model_stream" and should_stream_text(stream):
+                if text := extract_streaming_text(stream):
                     await updater.add_artifact(
-                        [], artifact_id=ARTIFACT_ID, append=True, last_chunk=True
+                        [Part(text=text)], artifact_id=ARTIFACT_ID, append=sent_text
                     )
-                await updater.requires_input(_text(updater, prompt))
-                return True
+                    sent_text = True
+                    if partial_text is not None:
+                        partial_text.append(text)
+            elif event == "on_chat_model_end":
+                if partial_text is not None and should_stream_text(stream):
+                    partial_text.clear()
+            elif event == "on_custom_event":
+                # Text the planner sends only as an event (its own reply, an error), which
+                # the WebSocket forwards as it arrives. It starts a new paragraph.
+                if text := extract_custom_event_text(stream):
+                    await updater.add_artifact(
+                        [Part(text=("\n\n" if sent_text else "") + text)],
+                        artifact_id=ARTIFACT_ID,
+                        append=sent_text,
+                    )
+                    sent_text = True
+            elif event == "on_chain_stream":
+                if prompt := extract_interrupt_value(stream):
+                    if sent_text:
+                        sent_text = False
+                        await _end_artifact(updater)
+                    await updater.requires_input(_text(updater, prompt))
+                    return True
+    except Exception:
+        if sent_text:
+            await _end_artifact(updater)
+        raise
 
     if sent_text:
-        await updater.add_artifact([], artifact_id=ARTIFACT_ID, append=True, last_chunk=True)
+        await _end_artifact(updater)
     return False
 
 
+async def _end_artifact(updater: TaskUpdater) -> None:
+    await updater.add_artifact([], artifact_id=ARTIFACT_ID, append=True, last_chunk=True)
+
+
 def _build_config(context: RequestContext, user_id: str, agent: str) -> dict:
-    return {
+    config = {
         "configurable": {
             "thread_id": context.context_id,
             "user_id": user_id,
@@ -167,6 +216,9 @@ def _build_config(context: RequestContext, user_id: str, agent: str) -> dict:
         },
         "recursion_limit": 50,  # same guard against runaway agents as the websocket
     }
+    if callbacks := tracing_callbacks():
+        config["callbacks"] = callbacks
+    return config
 
 
 def _build_input(config: dict, prompt: str, resume: bool) -> dict | Command:
@@ -187,11 +239,34 @@ def _build_input(config: dict, prompt: str, resume: bool) -> dict | Command:
     }
 
 
-async def _close_cancelled_run(graph, config: dict) -> None:
+async def _close_cancelled_run(graph, config: dict, partial_text: str) -> None:
+    """Close a run the caller cancelled and record it in the chat history, as the WebSocket does
+    for a stop. Failures are logged, not raised, so they never hide the cancellation."""
     try:
+        reason = await manual_stop_reason(graph, config)  # needs the plan, which closing clears
         await close_stopped_run(graph, config)
     except Exception:
         logging.error("Failed to close the cancelled run in thread %s",
+                      config["configurable"]["thread_id"], exc_info=True)
+        return
+    await _record_stopped(graph, config, partial_text, reason)
+
+
+async def _record_stopped(graph, config: dict, partial_text: str, reason: str) -> None:
+    try:
+        await record_stopped_in_history(graph, config, partial_text, reason)
+    except Exception:
+        logging.error("Failed to record the stopped run in thread %s",
+                      config["configurable"]["thread_id"], exc_info=True)
+
+
+async def _close_unfinished_run(graph, config: dict) -> None:
+    """Repair the thread after a run that did not finish. A failure here is logged, not raised,
+    so it never hides the cancellation or error being handled."""
+    try:
+        await close_stopped_run(graph, config)
+    except Exception:
+        logging.error("Failed to close the unfinished run in thread %s",
                       config["configurable"]["thread_id"], exc_info=True)
 
 

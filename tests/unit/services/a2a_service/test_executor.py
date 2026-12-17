@@ -1,11 +1,12 @@
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 from app.services.llm import LLMNotConfiguredError
+from tests.unit.services.a2a_service.conftest import FakeGraph, custom_event, interrupt_event, text_event
 
 
 def test_streams_the_agent_reply_as_an_artifact_and_completes(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph, text_event
-
     h = harness(FakeGraph(events=[text_event("Hel"), text_event("lo")]))
 
     task = _task(h.send("hi"))
@@ -15,8 +16,6 @@ def test_streams_the_agent_reply_as_an_artifact_and_completes(harness):
 
 
 def test_an_interrupt_leaves_the_task_waiting_for_input(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph, interrupt_event
-
     h = harness(FakeGraph(events=[interrupt_event("Delete cluster foo?")]))
 
     task = _task(h.send("delete foo"))
@@ -27,8 +26,6 @@ def test_an_interrupt_leaves_the_task_waiting_for_input(harness):
 
 def test_a_reply_to_a_waiting_task_resumes_the_graph(harness):
     from langgraph.types import Command
-    from tests.unit.services.a2a_service.conftest import FakeGraph, interrupt_event, text_event
-
     graph = FakeGraph(events=[interrupt_event("Delete cluster foo?")])
     h = harness(graph)
     waiting = _task(h.send("delete foo", contextId="ctx-1"))
@@ -44,8 +41,6 @@ def test_a_reply_to_a_waiting_task_resumes_the_graph(harness):
 
 
 def test_a_new_message_is_sent_to_the_graph_in_the_context_thread(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     graph = FakeGraph()
     h = harness(graph)
 
@@ -58,8 +53,6 @@ def test_a_new_message_is_sent_to_the_graph_in_the_context_thread(harness):
 
 
 def test_a_single_agent_is_targeted_directly(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     graph = FakeGraph()
     h = harness(graph, agents_metadata=[{"name": "rancher", "status": "active"}])
 
@@ -69,8 +62,6 @@ def test_a_single_agent_is_targeted_directly(harness):
 
 
 def test_fails_when_the_user_cannot_access_the_thread(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     h = harness(FakeGraph(), can_access=False)
 
     task = _task(h.send("hi", contextId="someone-elses"))
@@ -82,8 +73,6 @@ def test_fails_when_the_user_cannot_access_the_thread(harness):
 
 def test_fails_with_the_reason_when_no_agent_is_available(harness):
     from app.services.agent._constants import NoAgentAvailableError
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     h = harness(FakeGraph())
     h.build.side_effect = NoAgentAvailableError("No AI agents are available for your role.")
 
@@ -94,8 +83,6 @@ def test_fails_with_the_reason_when_no_agent_is_available(harness):
 
 
 def test_requires_auth_when_the_only_agent_needs_oauth2(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     h = harness(
         FakeGraph(),
         agents_metadata=[{"name": "github", "status": "active", "description": "needs_oauth2"}],
@@ -110,8 +97,6 @@ def test_requires_auth_when_the_only_agent_needs_oauth2(harness):
 def test_requires_auth_when_a_tool_call_needs_oauth2(harness):
     from types import SimpleNamespace
     from app.services.agent._constants import NeedsOauth2
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     h = harness(FakeGraph(error=NeedsOauth2(SimpleNamespace(name="github"))))
 
     task = _task(h.send("hi"))
@@ -131,8 +116,6 @@ def test_a_waiting_task_can_be_cancelled(harness):
 
 def test_a_new_task_does_not_answer_the_interrupt_of_a_cancelled_one(harness):
     from unittest.mock import AsyncMock, patch
-    from tests.unit.services.a2a_service.conftest import text_event
-
     graph, h = _waiting_harness(harness)
     waiting = _task(h.send("delete foo", contextId="ctx-1"))
     h.cancel(waiting["id"])
@@ -153,7 +136,7 @@ def test_a_new_task_does_not_answer_the_interrupt_of_a_cancelled_one(harness):
 
 @pytest.mark.asyncio
 async def test_cancelling_a_running_task_closes_the_stopped_run():
-    graph, close = await _cancel_running_task()
+    graph, close, _ = await _cancel_running_task()
 
     close.assert_awaited_once()
     assert close.await_args.args[0] is graph
@@ -164,14 +147,76 @@ async def test_cancelling_a_running_task_closes_the_stopped_run():
 @pytest.mark.asyncio
 async def test_a_failure_to_close_the_run_does_not_hide_the_cancellation():
     # _cancel_running_task asserts CancelledError still propagates
-    _, close = await _cancel_running_task(close_side_effect=RuntimeError("checkpointer down"))
+    _, close, _ = await _cancel_running_task(close_side_effect=RuntimeError("checkpointer down"))
 
     close.assert_awaited_once()
 
 
-def test_an_error_with_a_status_code_fails_the_task_with_that_code(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph
+@pytest.mark.asyncio
+async def test_cancelling_a_running_task_records_the_partial_answer_in_the_history():
+    graph, _, record = await _cancel_running_task(events=[text_event("Restarting "), text_event("now")])
 
+    record.assert_awaited_once()
+    assert record.await_args.args[0] is graph
+    assert record.await_args.args[1]["configurable"]["thread_id"] == "ctx-1"
+    assert record.await_args.args[2:] == ("Restarting now", "message-manual-stop")
+
+
+@pytest.mark.asyncio
+async def test_a_failure_to_record_the_stopped_run_does_not_hide_the_cancellation():
+    # _cancel_running_task asserts CancelledError still propagates
+    with patch("app.services.a2a.executor.record_stopped_in_history", AsyncMock(side_effect=RuntimeError("db down"))):
+        await _cancel_running_task()
+
+
+def test_closing_a_waiting_plan_for_a_new_task_records_it_in_the_history(harness):
+    graph, h = _waiting_harness(harness)
+    graph.interrupts = [object()]
+
+    with patch("app.services.a2a.executor.close_stopped_run", new_callable=AsyncMock), \
+         patch("app.services.a2a.executor.has_waiting_plan", AsyncMock(return_value=True)), \
+         patch("app.services.a2a.executor.record_stopped_in_history", new_callable=AsyncMock) as record:
+        _task(h.send("something else", contextId="ctx-1"))
+
+    record.assert_awaited_once()
+    assert record.await_args.args[2:] == ("", "planning-manual-stop")
+
+
+def test_closing_an_interrupt_that_is_not_a_plan_records_nothing(harness):
+    graph, h = _waiting_harness(harness)
+    graph.interrupts = [object()]
+
+    with patch("app.services.a2a.executor.close_stopped_run", new_callable=AsyncMock), \
+         patch("app.services.a2a.executor.has_waiting_plan", AsyncMock(return_value=False)), \
+         patch("app.services.a2a.executor.record_stopped_in_history", new_callable=AsyncMock) as record:
+        _task(h.send("something else", contextId="ctx-1"))
+
+    record.assert_not_awaited()
+
+
+def test_runs_are_traced_when_langfuse_is_configured(harness):
+    graph = FakeGraph()
+    h = harness(graph)
+
+    with patch("app.services.a2a.executor.tracing_callbacks", return_value=["tracer"]):
+        _task(h.send("hi"))
+
+    _, config = graph.calls[-1]
+    assert config["callbacks"] == ["tracer"]
+
+
+def test_runs_have_no_callbacks_when_tracing_is_off(harness):
+    graph = FakeGraph()
+    h = harness(graph)
+
+    with patch("app.services.a2a.executor.tracing_callbacks", return_value=[]):
+        _task(h.send("hi"))
+
+    _, config = graph.calls[-1]
+    assert "callbacks" not in config
+
+
+def test_an_error_with_a_status_code_fails_the_task_with_that_code(harness):
     class ModelError(Exception):
         status_code = 404
 
@@ -184,8 +229,6 @@ def test_an_error_with_a_status_code_fails_the_task_with_that_code(harness):
 
 
 def test_an_unexpected_error_fails_the_task_without_leaking_details(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     h = harness(FakeGraph(error=RuntimeError("password=hunter2")))
 
     task = _task(h.send("hi"))
@@ -196,8 +239,6 @@ def test_an_unexpected_error_fails_the_task_without_leaking_details(harness):
 
 
 def test_text_already_streamed_does_not_stop_the_task_failing(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph, text_event
-
     h = harness(FakeGraph(events=[text_event("Partial")], error=RuntimeError("boom")))
 
     task = _task(h.send("hi"))
@@ -206,8 +247,6 @@ def test_text_already_streamed_does_not_stop_the_task_failing(harness):
 
 
 def test_an_error_building_the_agent_fails_the_task(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     h = harness(FakeGraph())
     h.build.side_effect = RuntimeError("kubernetes unreachable at 10.0.0.1")
 
@@ -218,8 +257,6 @@ def test_an_error_building_the_agent_fails_the_task(harness):
 
 
 def test_an_unconfigured_model_is_reported_as_such(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     def unconfigured():
         raise LLMNotConfiguredError("LLM Model not configured.")
 
@@ -232,8 +269,6 @@ def test_an_unconfigured_model_is_reported_as_such(harness):
 
 
 def test_a_value_error_building_the_model_does_not_leak_its_details(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     def invalid():
         raise ValueError("1 validation error: api_key input_value='sk-secret'")
 
@@ -245,9 +280,72 @@ def test_a_value_error_building_the_model_does_not_leak_its_details(harness):
     assert "sk-secret" not in _status_text(task)
 
 
-def test_a_failure_in_a_streamed_request_ends_the_stream_with_a_failed_task(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph
+def test_a_planner_direct_reply_becomes_the_answer(harness):
+    h = harness(FakeGraph(events=[custom_event("planner-direct-reply", "Hello! How can I help?")]))
 
+    task = _task(h.send("hi"))
+
+    assert _artifact_text(task) == "Hello! How can I help?"
+    assert _state(task) == "TASK_STATE_COMPLETED"
+
+
+def test_custom_text_follows_streamed_text_as_a_new_paragraph(harness):
+    h = harness(FakeGraph(events=[text_event("Done."), custom_event("planner-plan-changes", "Added a step")]))
+
+    task = _task(h.send("hi"))
+
+    assert _artifact_text(task) == "Done.\n\nAdded a step"
+
+
+def test_custom_events_that_only_drive_the_ui_add_no_text(harness):
+    h = harness(FakeGraph(events=[custom_event("planner-plan-created", "<plan>{}</plan>"), text_event("Hi")]))
+
+    task = _task(h.send("hi"))
+
+    assert _artifact_text(task) == "Hi"
+
+
+def test_a_failure_after_streamed_text_closes_the_artifact(harness):
+    h = harness(FakeGraph(events=[text_event("Partial")], error=RuntimeError("boom")))
+
+    events = h.send_streaming("hi")
+
+    updates = [e["result"]["artifactUpdate"] for e in events if "artifactUpdate" in e.get("result", {})]
+    assert updates[-1].get("lastChunk") is True
+
+
+def test_a_failed_run_is_closed_so_the_thread_stays_usable(harness):
+    h = harness(FakeGraph(error=RuntimeError("tool exploded")))
+
+    with patch("app.services.a2a.executor.close_stopped_run", new_callable=AsyncMock) as close:
+        task = _task(h.send("hi", contextId="ctx-1"))
+
+    close.assert_awaited_once()
+    assert close.await_args.args[1]["configurable"]["thread_id"] == "ctx-1"
+    assert _state(task) == "TASK_STATE_FAILED"
+
+
+def test_a_failure_to_close_a_failed_run_still_fails_the_task(harness):
+    h = harness(FakeGraph(error=RuntimeError("tool exploded")))
+
+    with patch("app.services.a2a.executor.close_stopped_run", AsyncMock(side_effect=RuntimeError("db down"))):
+        task = _task(h.send("hi"))
+
+    assert _state(task) == "TASK_STATE_FAILED"
+    assert "db down" not in _status_text(task)
+
+
+def test_a_failure_to_build_the_agent_does_not_try_to_close_a_run(harness):
+    h = harness(FakeGraph())
+    h.build.side_effect = RuntimeError("kubernetes unreachable")
+
+    with patch("app.services.a2a.executor.close_stopped_run", new_callable=AsyncMock) as close:
+        _task(h.send("hi"))
+
+    close.assert_not_awaited()
+
+
+def test_a_failure_in_a_streamed_request_ends_the_stream_with_a_failed_task(harness):
     class ModelError(Exception):
         status_code = 404
 
@@ -287,13 +385,11 @@ def _status_text(task: dict) -> str:
 
 
 def _waiting_harness(harness):
-    from tests.unit.services.a2a_service.conftest import FakeGraph, interrupt_event
-
     graph = FakeGraph(events=[interrupt_event("Delete cluster foo?")])
     return graph, harness(graph)
 
 
-async def _cancel_running_task(close_side_effect=None):
+async def _cancel_running_task(close_side_effect=None, events=()):
     import asyncio
     from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -301,12 +397,12 @@ async def _cancel_running_task(close_side_effect=None):
     from a2a.server.context import ServerCallContext
     from a2a.types import Message, Part, Role, SendMessageRequest
     from app.services.a2a.executor import LizExecutor
-    from tests.unit.services.a2a_service.conftest import FakeGraph
-
     started = asyncio.Event()
 
     class BlockingGraph(FakeGraph):
         async def astream_events(self, input_data, config=None, **kwargs):
+            for event in events:
+                yield event
             started.set()
             await asyncio.Event().wait()  # an in-flight LLM or tool call
             yield  # pragma: no cover
@@ -327,11 +423,12 @@ async def _cancel_running_task(close_side_effect=None):
         build=AsyncMock(return_value=(graph, [{"name": "rancher", "status": "active"}])),
     )
 
-    with patch("app.services.a2a.executor.close_stopped_run", AsyncMock(side_effect=close_side_effect)) as close:
+    with patch("app.services.a2a.executor.close_stopped_run", AsyncMock(side_effect=close_side_effect)) as close, \
+         patch("app.services.a2a.executor.record_stopped_in_history", new_callable=AsyncMock) as record:
         run = asyncio.create_task(executor.execute(context, MagicMock(enqueue_event=AsyncMock())))
         await started.wait()
         run.cancel()
         with pytest.raises(asyncio.CancelledError):
             await run
 
-    return graph, close
+    return graph, close, record

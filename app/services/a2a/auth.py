@@ -42,8 +42,11 @@ class A2AAuthMiddleware:
         self.path_prefix = path_prefix
         self.resolve_user = resolve_user
 
+    def _protects(self, path: str) -> bool:
+        return path == self.path_prefix or path.startswith(self.path_prefix + "/")
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not scope["path"].startswith(self.path_prefix):
+        if scope["type"] != "http" or not self._protects(scope["path"]):
             await self.app(scope, receive, send)
             return
 

@@ -2,11 +2,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from langchain_core.runnables import RunnableConfig
 
 from app.services.agent.stopped_run import has_waiting_plan, manual_stop_reason
 from app.services.agent.supervisor import SupervisorGraph
 
-CONFIG = {"configurable": {"thread_id": "t-1"}}
+CONFIG: RunnableConfig = {"configurable": {"thread_id": "t-1"}}
 
 
 @pytest.mark.asyncio

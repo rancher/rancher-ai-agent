@@ -1,7 +1,9 @@
+from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.services.agent.loader import AgentConfig
 from app.services.llm import LLMNotConfiguredError
 from tests.unit.services.a2a_service.conftest import FakeGraph, custom_event, interrupt_event, text_event
 
@@ -97,7 +99,7 @@ def test_requires_auth_when_the_only_agent_needs_oauth2(harness):
 def test_requires_auth_when_a_tool_call_needs_oauth2(harness):
     from types import SimpleNamespace
     from app.services.agent._constants import NeedsOauth2
-    h = harness(FakeGraph(error=NeedsOauth2(SimpleNamespace(name="github"))))
+    h = harness(FakeGraph(error=NeedsOauth2(cast(AgentConfig, SimpleNamespace(name="github")))))
 
     task = _task(h.send("hi"))
 
@@ -128,6 +130,7 @@ def test_a_new_task_does_not_answer_the_interrupt_of_a_cancelled_one(harness):
     input_data, _ = graph.calls[-1]
     assert input_data["messages"][0].content == "list clusters"  # not Command(resume=...)
     close.assert_awaited_once()
+    assert close.await_args is not None
     assert close.await_args.args[0] is graph
     assert close.await_args.args[1]["configurable"]["thread_id"] == "ctx-1"
     assert close.await_args.kwargs == {"force": True}
@@ -139,6 +142,7 @@ async def test_cancelling_a_running_task_closes_the_stopped_run():
     graph, close, _ = await _cancel_running_task()
 
     close.assert_awaited_once()
+    assert close.await_args is not None
     assert close.await_args.args[0] is graph
     assert close.await_args.args[1]["configurable"]["thread_id"] == "ctx-1"
     assert close.await_args.kwargs == {}
@@ -157,6 +161,7 @@ async def test_cancelling_a_running_task_records_the_partial_answer_in_the_histo
     graph, _, record = await _cancel_running_task(events=[text_event("Restarting "), text_event("now")])
 
     record.assert_awaited_once()
+    assert record.await_args is not None
     assert record.await_args.args[0] is graph
     assert record.await_args.args[1]["configurable"]["thread_id"] == "ctx-1"
     assert record.await_args.args[2:] == ("Restarting now", "message-manual-stop")
@@ -179,6 +184,7 @@ def test_closing_a_waiting_plan_for_a_new_task_records_it_in_the_history(harness
         _task(h.send("something else", contextId="ctx-1"))
 
     record.assert_awaited_once()
+    assert record.await_args is not None
     assert record.await_args.args[2:] == ("", "planning-manual-stop")
 
 
@@ -237,6 +243,31 @@ async def test_a_message_on_a_task_that_can_continue_still_runs(state):
     await executor.execute(_queued_context(state), queue)
 
     build.assert_awaited_once()
+
+
+def test_the_reply_is_labelled_as_markdown(harness):
+    h = harness(FakeGraph(events=[text_event("| a |\n|---|\n| 1 |")]))
+
+    task = _task(h.send("hi"))
+
+    parts = [part for artifact in task["artifacts"] for part in artifact["parts"]]
+    assert {part["mediaType"] for part in parts} == {"text/markdown"}
+
+
+def test_text_from_a_custom_event_is_labelled_as_markdown(harness):
+    h = harness(FakeGraph(events=[custom_event("planner-direct-reply", "**Hello**")]))
+
+    task = _task(h.send("hi"))
+
+    assert task["artifacts"][0]["parts"][0]["mediaType"] == "text/markdown"
+
+
+def test_a_prompt_for_confirmation_is_labelled_as_markdown(harness):
+    _, h = _waiting_harness(harness)
+
+    task = _task(h.send("delete it"))
+
+    assert task["status"]["message"]["parts"][0]["mediaType"] == "text/markdown"
 
 
 def test_an_error_with_a_status_code_fails_the_task_with_that_code(harness):
@@ -344,6 +375,7 @@ def test_a_failed_run_is_closed_so_the_thread_stays_usable(harness):
         task = _task(h.send("hi", contextId="ctx-1"))
 
     close.assert_awaited_once()
+    assert close.await_args is not None
     assert close.await_args.args[1]["configurable"]["thread_id"] == "ctx-1"
     assert _state(task) == "TASK_STATE_FAILED"
 

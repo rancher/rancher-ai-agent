@@ -21,6 +21,7 @@ from a2a.types import Message, Part, TaskState
 from a2a.utils.constants import TERMINAL_TASK_STATES
 from fastapi import Request
 from langchain_core.messages import HumanMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 from starlette.requests import HTTPConnection
 
@@ -37,6 +38,7 @@ from ..agent.stopped_run import (
 from ..agent.supervisor import SupervisorGraph
 from ..agent.tracing import tracing_callbacks
 from ..llm import LLMNotConfiguredError
+from .card import MARKDOWN
 from ..agent.streaming import (
     extract_custom_event_text,
     extract_interrupt_value,
@@ -67,7 +69,7 @@ class LizExecutor(AgentExecutor):
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         connection: HTTPConnection = context.call_context.state["connection"]
         user_id: str = context.call_context.state["user_id"]
-        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+        updater = _updater_for(context, event_queue)
 
         # A message sent to a task that is still running is queued by the SDK and reaches us
         # once that task has finished. A finished task takes no more output, so running the
@@ -81,7 +83,7 @@ class LizExecutor(AgentExecutor):
             return
 
         if not context.current_task:
-            await event_queue.enqueue_event(new_task_from_user_message(context.message))
+            await event_queue.enqueue_event(new_task_from_user_message(_required(context.message, "message")))
         await updater.start_work()
 
         try:
@@ -148,7 +150,19 @@ class LizExecutor(AgentExecutor):
             await updater.complete()
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
-        await TaskUpdater(event_queue, context.task_id, context.context_id).cancel()
+        await _updater_for(context, event_queue).cancel()
+
+
+def _required[T](value: T | None, name: str) -> T:
+    if value is None:
+        raise ValueError(f"A2A request has no {name}")
+    return value
+
+
+def _updater_for(context: RequestContext, event_queue: EventQueue) -> TaskUpdater:
+    return TaskUpdater(
+        event_queue, _required(context.task_id, "task id"), _required(context.context_id, "context id")
+    )
 
 
 async def _stream(
@@ -171,7 +185,7 @@ async def _stream(
             if event == "on_chat_model_stream" and should_stream_text(stream):
                 if text := extract_streaming_text(stream):
                     await updater.add_artifact(
-                        [Part(text=text)], artifact_id=ARTIFACT_ID, append=sent_text
+                        [_markdown(text)], artifact_id=ARTIFACT_ID, append=sent_text
                     )
                     sent_text = True
                     if partial_text is not None:
@@ -184,7 +198,7 @@ async def _stream(
                 # the WebSocket forwards as it arrives. It starts a new paragraph.
                 if text := extract_custom_event_text(stream):
                     await updater.add_artifact(
-                        [Part(text=("\n\n" if sent_text else "") + text)],
+                        [_markdown(("\n\n" if sent_text else "") + text)],
                         artifact_id=ARTIFACT_ID,
                         append=sent_text,
                     )
@@ -194,7 +208,7 @@ async def _stream(
                     if sent_text:
                         sent_text = False
                         await _end_artifact(updater)
-                    await updater.requires_input(_text(updater, prompt))
+                    await updater.requires_input(_text(updater, prompt, markdown=True))
                     return True
     except Exception:
         if sent_text:
@@ -210,8 +224,8 @@ async def _end_artifact(updater: TaskUpdater) -> None:
     await updater.add_artifact([], artifact_id=ARTIFACT_ID, append=True, last_chunk=True)
 
 
-def _build_config(context: RequestContext, user_id: str, agent: str) -> dict:
-    config = {
+def _build_config(context: RequestContext, user_id: str, agent: str) -> RunnableConfig:
+    config: RunnableConfig = {
         "configurable": {
             "thread_id": context.context_id,
             "user_id": user_id,
@@ -233,7 +247,7 @@ def _build_config(context: RequestContext, user_id: str, agent: str) -> dict:
     return config
 
 
-def _build_input(config: dict, prompt: str, resume: bool) -> dict | Command:
+def _build_input(config: RunnableConfig, prompt: str, resume: bool) -> dict | Command:
     if resume:
         return Command(resume=prompt)
     configurable = config["configurable"]
@@ -251,7 +265,7 @@ def _build_input(config: dict, prompt: str, resume: bool) -> dict | Command:
     }
 
 
-async def _close_cancelled_run(graph, config: dict, partial_text: str) -> None:
+async def _close_cancelled_run(graph, config: RunnableConfig, partial_text: str) -> None:
     """Close a run the caller cancelled and record it in the chat history, as the WebSocket does
     for a stop. Failures are logged, not raised, so they never hide the cancellation."""
     try:
@@ -264,7 +278,7 @@ async def _close_cancelled_run(graph, config: dict, partial_text: str) -> None:
     await _record_stopped(graph, config, partial_text, reason)
 
 
-async def _record_stopped(graph, config: dict, partial_text: str, reason: str) -> None:
+async def _record_stopped(graph, config: RunnableConfig, partial_text: str, reason: str) -> None:
     try:
         await record_stopped_in_history(graph, config, partial_text, reason)
     except Exception:
@@ -272,7 +286,7 @@ async def _record_stopped(graph, config: dict, partial_text: str, reason: str) -
                       config["configurable"]["thread_id"], exc_info=True)
 
 
-async def _close_unfinished_run(graph, config: dict) -> None:
+async def _close_unfinished_run(graph, config: RunnableConfig) -> None:
     """Repair the thread after a run that did not finish. A failure here is logged, not raised,
     so it never hides the cancellation or error being handled."""
     try:
@@ -282,8 +296,14 @@ async def _close_unfinished_run(graph, config: dict) -> None:
                       config["configurable"]["thread_id"], exc_info=True)
 
 
-def _text(updater: TaskUpdater, text: str) -> Message:
-    return updater.new_agent_message([Part(text=text)])
+def _markdown(text: str) -> Part:
+    """Text the agents wrote, which is Markdown, labelled so the caller can tell."""
+    return Part(text=text, media_type=MARKDOWN)
+
+
+def _text(updater: TaskUpdater, text: str, markdown: bool = False) -> Message:
+    """An agent message: Liz's own notices are plain text, the agents' words are Markdown."""
+    return updater.new_agent_message([_markdown(text) if markdown else Part(text=text)])
 
 
 def _failure_message(error: Exception) -> str:

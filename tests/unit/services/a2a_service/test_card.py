@@ -45,7 +45,7 @@ def test_card_supports_streaming_and_text():
 
     assert card.capabilities.streaming is True
     assert list(card.default_input_modes) == ["text/plain"]
-    assert list(card.default_output_modes) == ["text/plain"]
+    assert list(card.default_output_modes) == ["text/markdown", "text/plain"]
 
 
 def test_card_requires_bearer_token():

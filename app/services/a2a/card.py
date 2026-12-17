@@ -25,6 +25,7 @@ OAUTH_SCOPES = {
     "offline_access": "Refresh the access token without signing in again.",
 }
 TEXT = "text/plain"
+MARKDOWN = "text/markdown"  # what the agents write: tables, code blocks, lists
 
 # A card must list at least one skill, so this stands in when there are no agents to list.
 GENERIC_SKILL = AgentSkill(
@@ -63,7 +64,7 @@ def build_agent_card(
         ],
         capabilities=AgentCapabilities(streaming=True, extended_agent_card=extended_card),
         default_input_modes=[TEXT],
-        default_output_modes=[TEXT],
+        default_output_modes=[MARKDOWN, TEXT],
         skills=[
             AgentSkill(id=c.name, name=c.displayName, description=c.description, tags=[c.name])
             for c in agent_configs

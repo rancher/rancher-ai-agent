@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
 
 from ...constants import (
@@ -19,7 +20,7 @@ from ...constants import (
 from .supervisor import SupervisorGraph
 
 
-async def patch_tool_result(agent: CompiledStateGraph, config: dict, error_message: str) -> None:
+async def patch_tool_result(agent: CompiledStateGraph | SupervisorGraph, config: RunnableConfig, error_message: str) -> None:
     """
     Inject a ToolMessage into the graph state so that a pending tool_use has a
     matching tool_result. This prevents validation errors from the LLM on the
@@ -52,7 +53,7 @@ STOPPED_PLANNER_STATE = {
 }
 
 
-async def close_stopped_thread(agent: CompiledStateGraph, config: dict, force: bool = False) -> None:
+async def close_stopped_thread(agent: CompiledStateGraph | SupervisorGraph, config: RunnableConfig, force: bool = False) -> None:
     """
     Close a stopped turn in the LLM-facing ``messages`` of a thread.
 
@@ -85,7 +86,7 @@ async def close_stopped_thread(agent: CompiledStateGraph, config: dict, force: b
     await agent.aupdate_state(config=config, values=values)
 
 
-async def close_stopped_run(agent: CompiledStateGraph | SupervisorGraph, config: dict, force: bool = False) -> None:
+async def close_stopped_run(agent: CompiledStateGraph | SupervisorGraph, config: RunnableConfig, force: bool = False) -> None:
     """
     Close a stopped run in the target thread and in the threads of its child agents.
 
@@ -104,14 +105,14 @@ async def close_stopped_run(agent: CompiledStateGraph | SupervisorGraph, config:
         if not child or not child.agent:
             continue
         for namespace in ("child", "planner"):
-            child_config = {
+            child_config: RunnableConfig = {
                 **config,
                 "configurable": {**config["configurable"], "thread_id": f"{thread_id}::{namespace}::{name}"},
             }
             await close_stopped_thread(child.agent, child_config, force)
 
 
-async def manual_stop_reason(agent: CompiledStateGraph | SupervisorGraph, config: dict) -> str:
+async def manual_stop_reason(agent: CompiledStateGraph | SupervisorGraph, config: RunnableConfig) -> str:
     """
     The reason to record when the user stops a run: a planning stop if a plan with
     subtasks is in progress, else a plain message stop. Call it before the run is closed,
@@ -124,7 +125,7 @@ async def manual_stop_reason(agent: CompiledStateGraph | SupervisorGraph, config
     return STOP_REASON_MESSAGE_MANUAL
 
 
-async def has_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, config: dict) -> bool:
+async def has_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, config: RunnableConfig) -> bool:
     """
     Whether a plan is waiting for the user: on an interrupt (plan approval or a child
     agent's confirmation), or for the answer to a question asked by a subtask.
@@ -137,7 +138,7 @@ async def has_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, config: 
     return bool(state.interrupts or state.values.get("awaiting_input"))
 
 
-async def record_stopped_in_history(agent: CompiledStateGraph, config: dict, partial_text: str, reason: str) -> None:
+async def record_stopped_in_history(agent: CompiledStateGraph, config: RunnableConfig, partial_text: str, reason: str) -> None:
     """
     Record a stopped execution in ``messages_history`` so it shows up in the chat history.
 
@@ -148,8 +149,6 @@ async def record_stopped_in_history(agent: CompiledStateGraph, config: dict, par
     is updated, so the stopped turn is not sent back to the LLM.
     """
     state = await agent.aget_state(config=config)
-    if not state:
-        return
 
     # messages_history is a LastValue channel: the full list must be written.
     history = list(state.values.get("messages_history", []))

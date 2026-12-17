@@ -21,6 +21,7 @@ from starlette.websockets import WebSocketState
 from langgraph.graph.state import CompiledStateGraph
 from langchain_core.language_models.llms import BaseLanguageModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
 from ..services.auth import get_user_id_from_token
@@ -244,7 +245,7 @@ async def _handle_single_agent_oauth(
         return agent
 
 
-async def _send_stopped_plan_event(agent: CompiledStateGraph | SupervisorGraph, config: dict, websocket: WebSocket) -> None:
+async def _send_stopped_plan_event(agent: CompiledStateGraph | SupervisorGraph, config: RunnableConfig, websocket: WebSocket) -> None:
     """
     Notify the client that the plan in the agent's thread was cancelled by a stop.
 
@@ -258,7 +259,7 @@ async def _send_stopped_plan_event(agent: CompiledStateGraph | SupervisorGraph, 
         await websocket.send_text(event)
 
 
-async def _cancel_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, config: dict, websocket: WebSocket) -> bool:
+async def _cancel_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, config: RunnableConfig, websocket: WebSocket) -> bool:
     """
     Cancel a plan that is waiting for the user when a stop arrives while nothing runs.
 
@@ -285,7 +286,7 @@ async def _cancel_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, conf
 async def _call_agent(
     agent: CompiledStateGraph,
     input_data: Any,
-    config: dict,
+    config: RunnableConfig,
     websocket: WebSocket,
     open_message: bool = True,
 ) -> str | None:
@@ -387,7 +388,7 @@ async def _cancel_task(task: asyncio.Task) -> None:
 async def _stream_agent_events(
     agent: CompiledStateGraph,
     input_data: Any,
-    config: dict,
+    config: RunnableConfig,
     websocket: WebSocket,
     partial_text: list[str] | None = None,
 ) -> None:
@@ -486,7 +487,7 @@ def _parse_websocket_request(request: str) -> WebSocketRequest:
             ui_tools={}
         )
 
-def _build_config(base_config: dict, request_id: str, ws_request: WebSocketRequest) -> dict:
+def _build_config(base_config: dict, request_id: str, ws_request: WebSocketRequest) -> RunnableConfig:
     """
     Builds the configuration dictionary for an agent run.
     
@@ -503,7 +504,7 @@ def _build_config(base_config: dict, request_id: str, ws_request: WebSocketReque
     Returns:
         A configuration dictionary ready for agent.astream_events.
     """
-    config = {
+    config: RunnableConfig = {
         **base_config,
         "configurable": {**base_config["configurable"]},
         "recursion_limit": 50, # Prevent infinite recursion in case of misbehaving agents

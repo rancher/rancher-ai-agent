@@ -42,8 +42,8 @@ class FakeGraph:
     """Stands in for a compiled agent graph."""
 
     def __init__(self, events=(), interrupts=(), error: Exception | None = None):
-        self.events = list(events)
-        self.interrupts = list(interrupts)
+        self.events: list[dict] = list(events)
+        self.interrupts: list[object] = list(interrupts)
         self.error = error
         self.calls: list[tuple] = []
 

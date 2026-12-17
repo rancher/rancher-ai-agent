@@ -109,6 +109,13 @@ spec:
               mcpURL:
                 description: MCPURL is the Model Context Protocol server URL
                 type: string
+              skills:
+                description: |-
+                  Skills lists the names of AIAgentSkills (scope: agent) available to this agent.
+                  An agent needs an MCPURL, at least one skill, or both.
+                items:
+                  type: string
+                type: array
               systemPrompt:
                 description: SystemPrompt is the initial system-level instructions
                   for the agent

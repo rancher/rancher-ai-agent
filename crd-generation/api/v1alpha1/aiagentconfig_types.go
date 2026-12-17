@@ -61,6 +61,11 @@ type AIAgentConfigSpec struct {
 	// LLMModelEnabled indicates if a custom LLM model is enabled for this agent
 	// +optional
 	LLMModelEnabled bool `json:"llmModelEnabled,omitempty"`
+
+	// Skills lists the names of AIAgentSkills (scope: agent) available to this agent.
+	// An agent needs an MCPURL, at least one skill, or both.
+	// +optional
+	Skills []string `json:"skills,omitempty"`
 }
 
 // SecretKeyRef identifies a key within a Kubernetes secret.

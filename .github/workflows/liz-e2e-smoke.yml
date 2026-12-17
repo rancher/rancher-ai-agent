@@ -59,16 +59,16 @@ jobs:
       max-parallel: 1
       matrix:
         llm:
-          # Gemini
-          - active_llm: "gemini"
-            model: "gemini-3.5-flash-lite"
+          # OpenAI
+          - active_llm: "openai"
+            model: "gpt-5.5"
           # Add more providers/models below (the matching secrets must exist in this repo)
           # Bedrock
           # - active_llm: "bedrock"
           #   model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
-          # OpenAI
-          # - active_llm: "openai"
-          #   model: "gpt-4o"
+          # Gemini
+          # - active_llm: "gemini"
+          #   model: "gemini-3.5-flash-lite"
 
     steps:
       - name: Verify required secrets

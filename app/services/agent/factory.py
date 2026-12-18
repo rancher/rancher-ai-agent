@@ -243,12 +243,15 @@ def _reopen_session_when_lost(tools: list[BaseTool], mcp_client: MCPAdapter) -> 
     Calls aren't retried: a call that hits an expired session tells the model to call the
     tool again, on the new session.
     """
-    async def reopen() -> bool:
-        logging.warning("MCP session was lost, opening a new one")
+    async def close() -> None:
         try:
             await mcp_client.client.close()
         except Exception as e:
-            logging.debug(f"Error closing the lost MCP session: {e}")
+            logging.debug(f"Error closing the MCP session: {e}")
+
+    async def reopen() -> bool:
+        logging.warning("MCP session was lost, opening a new one")
+        await close()
         try:
             await mcp_client.__aenter__()
             # List the tools on the new session so it has the x-mcp-header map.
@@ -256,6 +259,8 @@ def _reopen_session_when_lost(tools: list[BaseTool], mcp_client: MCPAdapter) -> 
             return True
         except Exception as e:
             logging.warning(f"Could not reopen the MCP session, the MCP server may be unavailable: {e}")
+            # Don't keep a session without the header map: closing it makes the next call try again.
+            await close()
             return False
 
     def reopen_on_lost_session(call):

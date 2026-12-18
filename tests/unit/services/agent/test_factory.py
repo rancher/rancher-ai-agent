@@ -1036,3 +1036,44 @@ async def test_tool_call_reopens_session_the_server_no_longer_knows(mock_update_
 
     await close_mcp_sessions(websocket)
     assert not adapter.client.is_connected()
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._update_agent_status')
+async def test_reopen_closes_new_session_when_listing_tools_fails(mock_update_status):
+    """Verify a reopened session whose tool listing fails is closed, so the next call reopens it again
+    instead of using a session without the x-mcp-header map."""
+    from fastmcp import FastMCP, Client
+    from langchain.mcp import MCPAdapter
+
+    server = FastMCP("test")
+
+    @server.tool
+    def ping() -> str:
+        return "pong"
+
+    adapter = MCPAdapter(Client(server))
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None)
+    mock_config.name = "TestAgent"
+
+    with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
+        tools = await _load_mcp_tools(mock_config, websocket)
+
+    # End the session's background task, as a dropped connection does.
+    state = adapter.client._session_state
+    state.stop_event.set()
+    await state.session_task
+
+    failing_list = AsyncMock(side_effect=RuntimeError("protocol error"))
+    with patch.object(adapter.client, "list_tools", failing_list):
+        await tools[0].ainvoke({})
+    failing_list.assert_awaited_once()
+    assert not adapter.client.is_connected()
+
+    result = await tools[0].ainvoke({})
+    assert result[0]["text"] == "pong"
+    assert adapter.client.is_connected()
+
+    await close_mcp_sessions(websocket)

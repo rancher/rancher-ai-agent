@@ -6,6 +6,7 @@ Tests agent creation and MCP tool setup.
 import pytest
 import os
 from unittest.mock import MagicMock, AsyncMock, patch
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 from app.services.agent.factory import (
@@ -917,40 +918,76 @@ async def test_close_mcp_sessions_without_sessions_is_noop():
     await close_mcp_sessions(websocket)
 
 
+@asynccontextmanager
+async def _serve_over_http(server):
+    """Run a FastMCP server over streamable HTTP on a free local port and yield its MCP URL."""
+    import asyncio
+    import socket
+    import uvicorn
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    http_server = uvicorn.Server(uvicorn.Config(server.http_app(), host="127.0.0.1", port=port, log_level="error"))
+    task = asyncio.create_task(http_server.serve())
+    try:
+        while not http_server.started:
+            if task.done():
+                task.result()
+            await asyncio.sleep(0.05)
+        yield f"http://127.0.0.1:{port}/mcp"
+    finally:
+        http_server.should_exit = True
+        await task
+
+
 @pytest.mark.asyncio
 @patch('app.services.agent.factory._update_agent_status')
-async def test_load_mcp_tools_keeps_real_session_open_after_list_tools(mock_update_status):
-    """Verify tool calls reuse the session that listed the tools, with a real MCPAdapter.
+async def test_tool_call_sends_mcp_param_headers_on_held_session(mock_update_status):
+    """Verify tool calls run on the session that listed the tools, so x-mcp-header arguments
+    are sent as Mcp-Param-* headers, with a real MCPAdapter over HTTP.
 
-    ``MCPAdapter.list_tools()`` enters and exits ``async with self`` itself. That nested exit
-    must not close the session held for the WebSocket. It doesn't, because ``fastmcp.Client``
-    counts nested contexts. This test catches it if a FastMCP or langchain upgrade changes that.
+    The MCP SDK keeps the argument-to-header map on the session that listed the tools. A call
+    on any other session omits the header and the server rejects it with HeaderMismatch (-32020).
+    ``MCPAdapter.list_tools()`` also exits its own ``async with self``, which must not close the
+    held session; this catches it if a FastMCP or langchain upgrade changes that.
     """
     from fastmcp import FastMCP, Client
+    from fastmcp.server.dependencies import get_http_headers
     from langchain.mcp import MCPAdapter
+    from mcp.shared.exceptions import MCPError
+    from pydantic import Field
+    from typing import Annotated
 
     server = FastMCP("test")
 
     @server.tool
-    def ping() -> str:
-        return "pong"
+    def whoami(owner: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Owner"})]) -> str:
+        """Return the Mcp-Param-Owner header the server received."""
+        return get_http_headers().get("mcp-param-owner", "<missing>")
 
-    adapter = MCPAdapter(Client(server))
-    websocket = MagicMock()
-    websocket.state = SimpleNamespace()
+    async with _serve_over_http(server) as url:
+        adapter = MCPAdapter(Client(url))
+        websocket = MagicMock()
+        websocket.state = SimpleNamespace()
 
-    with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
-        tools = await _load_mcp_tools(MagicMock(toolset=None), websocket)
+        with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
+            tools = await _load_mcp_tools(MagicMock(toolset=None), websocket)
 
-    assert adapter.client.is_connected()
-    listing_session = adapter.client.session
+        assert adapter.client.is_connected()
+        listing_session = adapter.client.session
 
-    result = await tools[0].ainvoke({})
-    assert result[0]["text"] == "pong"
-    assert adapter.client.session is listing_session
+        result = await tools[0].ainvoke({"owner": "rancher"})
+        assert result[0]["text"] == "rancher"
+        assert adapter.client.session is listing_session
 
-    await close_mcp_sessions(websocket)
-    assert not adapter.client.is_connected()
+        # Without the held session the call fails: a session that never listed the tool omits the header.
+        async with Client(url) as fresh_client:
+            with pytest.raises(MCPError, match="Mcp-Param-Owner header is missing"):
+                await fresh_client.call_tool("whoami", {"owner": "rancher"})
+
+        await close_mcp_sessions(websocket)
+        assert not adapter.client.is_connected()
 
 
 

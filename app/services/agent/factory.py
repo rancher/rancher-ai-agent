@@ -1,11 +1,12 @@
 import os
 import logging
-from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 
 import httpx2
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_REQUEST
 from kubernetes import client
 
 from .loader import (
@@ -28,6 +29,7 @@ from ._constants import NoAgentAvailableError, NeedsOauth2
 from fastapi import  WebSocket
 from langchain_core._api import suppress_langchain_beta_warning
 from langchain_core.language_models.llms import BaseLanguageModel
+from langchain_core.tools import BaseTool, ToolException
 with suppress_langchain_beta_warning():
     from langchain.mcp import MCPAdapter
 from langgraph.graph.state import Checkpointer, CompiledStateGraph
@@ -223,7 +225,67 @@ async def _load_mcp_tools(agent_cfg: AgentConfig, websocket: WebSocket) -> list:
 
 
 
-def _mcp_sessions(websocket: WebSocket) -> dict[str, AsyncExitStack]:
+def _is_expired_session_error(error: ToolException) -> bool:
+    """Whether a tool call failed because the MCP server no longer knows the session.
+
+    A server that restarted answers the old session with HTTP 404, which the MCP SDK
+    reports as INVALID_REQUEST, either "Session terminated" or the server's own error.
+    """
+    cause = error.__cause__
+    return isinstance(cause, MCPError) and cause.code == INVALID_REQUEST
+
+
+def _reopen_session_when_lost(tools: list[BaseTool], mcp_client: MCPAdapter) -> None:
+    """Make the tools reopen the agent's MCP session when it was lost.
+
+    A session is lost when its connection dropped (e.g. the MCP server was down) or when the
+    server no longer knows it (e.g. it restarted quickly, without the connection dropping).
+    Calls aren't retried: a call that hits an expired session tells the model to call the
+    tool again, on the new session.
+    """
+    async def reopen() -> bool:
+        logging.warning("MCP session was lost, opening a new one")
+        try:
+            await mcp_client.client.close()
+        except Exception as e:
+            logging.debug(f"Error closing the lost MCP session: {e}")
+        try:
+            await mcp_client.__aenter__()
+            # List the tools on the new session so it has the x-mcp-header map.
+            await mcp_client.client.list_tools(cache_mode="bypass")
+            return True
+        except Exception as e:
+            logging.warning(f"Could not reopen the MCP session, the MCP server may be unavailable: {e}")
+            return False
+
+    def reopen_on_lost_session(call):
+        async def call_tool(**arguments):
+            # FastMCP won't open a new session while the lost one is held, so reopen it first.
+            # If that fails, the call reports that the MCP server is unavailable.
+            if not mcp_client.client.is_connected():
+                await reopen()
+            try:
+                return await call(**arguments)
+            except ToolException as e:
+                if _is_expired_session_error(e) and await reopen():
+                    logging.warning("Reopened the MCP session after it was lost")
+                    # In the first block: the tool result middleware only passes that one to the model.
+                    # tool_content is langchain.mcp's internal; skip the hint if it isn't the expected shape.
+                    content = getattr(e, "tool_content", None)
+                    if content and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
+                        content[0]["text"] += (
+                            " The connection to the MCP server was lost and has been reopened. Call the tool again."
+                        )
+                raise
+        return call_tool
+
+    for tool in tools:
+        # `coroutine` is the async function LangChain awaits when the agent calls the tool (here, the MCP call).
+        # Wrap it so a lost session is reopened.
+        tool.coroutine = reopen_on_lost_session(tool.coroutine)
+
+
+def _mcp_sessions(websocket: WebSocket) -> dict[str, MCPAdapter]:
     """Return the WebSocket's held MCP sessions, keyed by agent name, creating the map on first use."""
     sessions = getattr(websocket.state, "mcp_sessions", None)
     if sessions is None:
@@ -232,10 +294,15 @@ def _mcp_sessions(websocket: WebSocket) -> dict[str, AsyncExitStack]:
     return sessions
 
 
-async def _close_mcp_session(agent_name: str, session: AsyncExitStack) -> None:
-    """Close one held MCP session, logging instead of raising so other cleanup still runs."""
+async def _close_mcp_session(agent_name: str, mcp_client: MCPAdapter) -> None:
+    """Close one held MCP session, logging instead of raising so other cleanup still runs.
+
+    Force-closes the client instead of exiting the adapter's context: a reopened session was
+    entered from a tool call's task, and FastMCP only lets a context exit from the task that
+    entered it.
+    """
     try:
-        await session.aclose()
+        await mcp_client.client.close()
     except Exception as e:
         logging.warning(f"Failed to close MCP session for agent '{agent_name}': {e}")
 
@@ -252,25 +319,24 @@ async def _list_tools_on_held_session(mcp_client: MCPAdapter, websocket: WebSock
     """
     Open the MCP adapter until the WebSocket closes, and load the tools on it.
 
-    This is the usage MCPAdapter documents (``async with adapter: ...``). Tool calls then
-    reuse the session that listed the tools, which is where the MCP SDK keeps the map it
-    uses to send x-mcp-header arguments as Mcp-Param-* headers.
+    Tool calls then reuse the session that listed the tools, which is where the MCP SDK keeps
+    the map it uses to send x-mcp-header arguments as Mcp-Param-* headers.
 
     One session is held per agent. When the tools are reloaded (e.g. after an OAuth2 login),
     the new session replaces the agent's previous one, which is closed so stale sessions
     don't pile up until the WebSocket disconnects.
     """
-    # The local stack closes the adapter if list_tools() raises. On success, pop_all() moves
-    # the pending close into a new stack, leaving this one empty, so the adapter stays open
-    # until it is replaced or close_mcp_sessions() runs on disconnect.
-    async with AsyncExitStack() as stack:
-        await stack.enter_async_context(mcp_client)
+    try:
+        await mcp_client.__aenter__()
         tools = await mcp_client.list_tools()
-        session = stack.pop_all()
+    except BaseException:
+        await mcp_client.client.close()
+        raise
+    _reopen_session_when_lost(tools, mcp_client)
 
     sessions = _mcp_sessions(websocket)
     previous = sessions.pop(agent_name, None)
-    sessions[agent_name] = session
+    sessions[agent_name] = mcp_client
     if previous is not None:
         await _close_mcp_session(agent_name, previous)
     return tools

@@ -40,9 +40,6 @@ def test_tasks_are_stored_in_postgres_when_storage_is_enabled():
     assert engine.url.drivername == "postgresql+psycopg_async"
 
 
-def test_falls_back_to_memory_if_the_connection_string_is_unusable(caplog):
-    store, engine = create_task_store(True, "host=db dbname=liz")
-
-    assert isinstance(store, InMemoryTaskStore)
-    assert engine is None
-    assert "A2A tasks will be kept in memory" in caplog.text
+def test_an_unusable_connection_string_is_an_error():
+    with pytest.raises(ValueError, match="postgresql://"):
+        create_task_store(True, "host=db dbname=liz")

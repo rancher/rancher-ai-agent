@@ -26,10 +26,6 @@ def a2a_enabled() -> bool:
     return os.environ.get("A2A_ENABLED", "false").lower() == "true"
 
 
-def _base_url() -> str:
-    return os.environ.get("A2A_BASE_URL") or os.environ.get("RANCHER_URL", "") or "http://localhost"
-
-
 def _rancher_url() -> str | None:
     """The Rancher URL, found the same way the rest of Liz finds it."""
     return os.environ.get("RANCHER_URL", "").strip() or load_rancher_url()
@@ -45,7 +41,7 @@ def mount_a2a(app: FastAPI) -> None:
         logging.warning("A2A_ENABLED is true but no Rancher URL is known (set RANCHER_URL), so A2A is disabled")
         return
 
-    base_url = _base_url()
+    base_url = os.environ.get("A2A_BASE_URL") or rancher_url
     task_store, app.state.a2a_engine = create_task_store(
         os.environ.get("DB_ENABLED", "false").lower() == "true",
         os.environ.get("DB_CONNECTION_STRING", ""),

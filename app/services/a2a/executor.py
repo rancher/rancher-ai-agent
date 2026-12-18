@@ -203,9 +203,7 @@ async def _stream(
             event = stream["event"]
             if event == "on_chat_model_stream" and should_stream_text(stream):
                 if text := extract_streaming_text(stream):
-                    await updater.add_artifact(
-                        [_markdown(text)], artifact_id=ARTIFACT_ID, append=sent_text
-                    )
+                    await _send_text(updater, text, append=sent_text)
                     sent_text = True
                     if partial_text is not None:
                         partial_text.append(text)
@@ -216,11 +214,7 @@ async def _stream(
                 # Text the planner sends only as an event (its own reply, an error), which
                 # the WebSocket forwards as it arrives. It starts a new paragraph.
                 if text := extract_custom_event_text(stream):
-                    await updater.add_artifact(
-                        [_markdown(("\n\n" if sent_text else "") + text)],
-                        artifact_id=ARTIFACT_ID,
-                        append=sent_text,
-                    )
+                    await _send_text(updater, ("\n\n" if sent_text else "") + text, append=sent_text)
                     sent_text = True
             elif event == "on_chain_stream":
                 if prompt := extract_interrupt_value(stream):
@@ -237,6 +231,10 @@ async def _stream(
     if sent_text:
         await _end_artifact(updater)
     return False
+
+
+async def _send_text(updater: TaskUpdater, text: str, append: bool) -> None:
+    await updater.add_artifact([_markdown(text)], artifact_id=ARTIFACT_ID, append=append)
 
 
 async def _end_artifact(updater: TaskUpdater) -> None:

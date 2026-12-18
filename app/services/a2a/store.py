@@ -1,7 +1,5 @@
 """Where A2A tasks are kept: in Postgres when Liz's storage is enabled, else in memory."""
 
-import logging
-
 from a2a.server.tasks import InMemoryTaskStore, TaskStore
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -26,14 +24,12 @@ def create_task_store(db_enabled: bool, connection_string: str) -> tuple[TaskSto
 
     Follows the same switch as the chat checkpoints, so tasks and the conversations
     they resume persist together. Connections are opened lazily, on first use.
+    Raises ``ValueError`` if storage is enabled but the connection string is not a
+    PostgreSQL URL, rather than quietly losing tasks on restart.
     """
     if not db_enabled:
         return InMemoryTaskStore(), None
-    try:
-        engine = create_async_engine(sqlalchemy_url(connection_string))
-    except ValueError as e:
-        logging.error("%s. A2A tasks will be kept in memory.", e)
-        return InMemoryTaskStore(), None
+    engine = create_async_engine(sqlalchemy_url(connection_string))
 
     from a2a.server.tasks.database_task_store import DatabaseTaskStore
 

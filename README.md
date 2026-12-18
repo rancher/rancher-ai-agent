@@ -128,7 +128,7 @@ Liz can be called by other agents over the [A2A protocol](https://a2a-protocol.o
 | Setting | Purpose |
 |---------|---------|
 | `A2A_ENABLED` | Mounts the A2A routes when `true`. Needs a Rancher URL (see below); without one A2A stays off and a warning is logged. Helm: `a2a.enabled`. |
-| `A2A_BASE_URL` | Externally reachable URL advertised in the Agent Card (falls back to `RANCHER_URL`). Helm: `a2a.baseUrl`. |
+| `A2A_BASE_URL` | Externally reachable URL advertised in the Agent Card (falls back to the Rancher URL). Helm: `a2a.baseUrl`. |
 
 * The public Agent Card is at `/.well-known/agent-card.json`. It needs no credentials and doesn't reveal which agents are configured: it has a single generic "Rancher assistant" skill.
 * The card offers two ways to authenticate: the OAuth 2 authorization code flow with Rancher (`<rancher>/oidc/authorize` and `<rancher>/oidc/token`), or a Rancher token sent as a Bearer token. The OAuth option needs Rancher's `oidc-provider` feature enabled and an `OIDCClient` registered for the calling client. Liz takes the Rancher URL from `RANCHER_URL`, or else the `internal-server-url` setting, as it does for authentication and RBAC. A2A is not enabled if neither gives a URL.

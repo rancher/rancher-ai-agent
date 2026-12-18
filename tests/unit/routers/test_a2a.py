@@ -110,6 +110,16 @@ def test_the_rancher_url_falls_back_to_the_cluster_setting(enabled, monkeypatch)
     assert flow["authorizationUrl"] == "https://internal.example.com/oidc/authorize"
 
 
+def test_the_card_url_falls_back_to_the_rancher_url_found_in_the_cluster(enabled, monkeypatch):
+    monkeypatch.delenv("RANCHER_URL")
+    monkeypatch.delenv("A2A_BASE_URL", raising=False)
+
+    with patch("app.routers.a2a.load_rancher_url", return_value="https://internal.example.com"):
+        card = _client().get(CARD_PATH).json()
+
+    assert card["supportedInterfaces"][0]["url"] == f"https://internal.example.com{RPC_PATH}"
+
+
 def test_a2a_stays_off_without_a_rancher_url(enabled, monkeypatch, caplog):
     monkeypatch.delenv("RANCHER_URL")
 

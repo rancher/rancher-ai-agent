@@ -143,13 +143,18 @@ async def get_user_id(host: str, token: str) -> str | None:
 
     return None
 
-def session_token(connection) -> str:
+def rancher_token(connection) -> str:
     """
-    The caller's Rancher token: the one the A2A authentication verified (kept in the
-    request state), else the R_SESS cookie the Rancher UI sends.
+    The Rancher token to act with for this connection.
+
+    A token the A2A authentication verified (kept in the request state) always wins,
+    so an A2A caller never runs with the deployment's RANCHER_API_TOKEN. Otherwise the
+    RANCHER_API_TOKEN env var is preferred, falling back to the R_SESS cookie.
     """
-    token = connection.scope.get("state", {}).get("rancher_token")
-    return token if isinstance(token, str) else connection.cookies.get("R_SESS", "")
+    verified = connection.scope.get("state", {}).get("rancher_token")
+    if isinstance(verified, str) and verified:
+        return verified
+    return os.environ.get("RANCHER_API_TOKEN", connection.cookies.get("R_SESS", ""))
 
 
 async def get_user_id_from_token(cookies) -> str | None:

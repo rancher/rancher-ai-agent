@@ -129,6 +129,9 @@ class LizExecutor(AgentExecutor):
         except NoAgentAvailableError as e:
             await updater.failed(_text(updater, str(e)))
             return
+        except NeedsOauth2 as e:  # the only agent's MCP server wants the user to sign in
+            await updater.requires_auth(_text(updater, _auth_message(e.agent_cfg.name)))
+            return
 
         active = [a for a in agents if a.get("status") == "active"]
         single_agent = "" if isinstance(graph, SupervisorGraph) or len(active) != 1 else active[0]["name"]

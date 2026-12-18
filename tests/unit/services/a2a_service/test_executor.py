@@ -112,6 +112,18 @@ def test_requires_auth_when_the_only_agent_needs_oauth2(harness):
     assert "github" in _status_text(task)
 
 
+def test_requires_auth_when_building_the_agent_needs_oauth2(harness):
+    from types import SimpleNamespace
+    from app.services.agent._constants import NeedsOauth2
+    h = harness(FakeGraph())
+    h.build.side_effect = NeedsOauth2(cast(AgentConfig, SimpleNamespace(name="github")))
+
+    task = _task(h.send("hi"))
+
+    assert _state(task) == "TASK_STATE_AUTH_REQUIRED"
+    assert "github" in _status_text(task)
+
+
 def test_requires_auth_when_a_tool_call_needs_oauth2(harness):
     from types import SimpleNamespace
     from app.services.agent._constants import NeedsOauth2

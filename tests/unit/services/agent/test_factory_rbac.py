@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, AsyncMock, patch
 
 from app.services.agent.factory import build_agent, load_agents_for_user
 from app.services.agent._constants import NoAgentAvailableError
-from app.services.agent.loader import AgentConfig
+from app.services.agent.loader import AgentConfig, AuthenticationType
 
 
 def _agent(name: str) -> AgentConfig:
@@ -148,6 +148,35 @@ async def test_load_agents_for_user_uses_the_token_from_the_request_state_not_a_
         await load_agents_for_user(request)
 
     accessible.assert_awaited_once_with("bearer-token")
+
+
+@pytest.mark.asyncio
+async def test_the_callers_token_wins_over_the_api_token_from_the_environment():
+    request = _http_request(state={"rancher_token": "bearer-token"})
+    accessible = AsyncMock(return_value=[_agent("rancher")])
+    with patch("app.services.agent.factory.rbac_enabled", return_value=True), \
+         patch("app.services.agent.factory.accessible_agent_configs", accessible), \
+         patch.dict("os.environ", {"RANCHER_API_TOKEN": "service-token"}):
+        await load_agents_for_user(request)
+
+    accessible.assert_awaited_once_with("bearer-token")
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_run_with_the_callers_token_not_the_api_token_from_the_environment():
+    from app.services.agent.factory import create_mcp_client
+    request = _http_request(state={"rancher_token": "bearer-token"})
+    config = MagicMock()
+    config.authentication = AuthenticationType.RANCHER
+    config.mcp_url = "mcp-service:8080"
+    config.ca_bundle_ref = None
+    with patch("app.services.agent.factory.MCPAdapter"), \
+         patch("app.services.agent.factory.Client"), \
+         patch("app.services.agent.factory.StreamableHttpTransport") as transport, \
+         patch.dict("os.environ", {"RANCHER_API_TOKEN": "service-token"}):
+        await create_mcp_client(config, request)
+
+    assert transport.call_args.kwargs["headers"]["R_token"] == "bearer-token"
 
 
 @pytest.mark.asyncio

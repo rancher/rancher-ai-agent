@@ -20,11 +20,12 @@ from .loader import (
 from .planner import create_planner_agent
 from ..rbac import accessible_agent_configs, rbac_enabled, RBACError
 from ..oauth2 import get_oauth_cookie_names
+from ..auth import rancher_token
 from .supervisor import create_supervisor_agent, ChildAgent, SupervisorGraph
 from .child import create_child_agent
 from .tool_meta import get_tool_meta
 from ._constants import NoAgentAvailableError, NeedsOauth2
-from fastapi import  WebSocket
+from starlette.requests import HTTPConnection
 from langchain_core._api import suppress_langchain_beta_warning
 from langchain_core.language_models.llms import BaseLanguageModel
 with suppress_langchain_beta_warning():
@@ -53,7 +54,7 @@ class _OAuth2BearerAuth(httpx2.Auth):
             self.unauthorized = True
 
 
-async def build_agent(llm: BaseLanguageModel, websocket: WebSocket) -> tuple[CompiledStateGraph | SupervisorGraph, list[dict]]:
+async def build_agent(llm: BaseLanguageModel, connection: HTTPConnection) -> tuple[CompiledStateGraph | SupervisorGraph, list[dict]]:
     """
     Build an agent graph from AIAgentConfig CRDs.
 
@@ -63,7 +64,7 @@ async def build_agent(llm: BaseLanguageModel, websocket: WebSocket) -> tuple[Com
 
     Args:
         llm: The language model to use for agent reasoning.
-        websocket: WebSocket connection for authentication context.
+        connection: Incoming HTTP or WebSocket connection, used for cookies and app state.
 
     Returns:
         A tuple of (compiled agent graph, agent metadata list).
@@ -71,11 +72,11 @@ async def build_agent(llm: BaseLanguageModel, websocket: WebSocket) -> tuple[Com
     Raises:
         NoAgentAvailableError: If no agent configurations exist or all MCP connections fail.
     """
-    checkpointer = websocket.app.memory_manager.get_checkpointer()
+    checkpointer = connection.app.memory_manager.get_checkpointer()
 
     # Fetch only the agents the requesting user is allowed to access. On the RBAC
     # path this is a single scoped call to Rancher (no full CRD listing).
-    agent_configs = await _load_agents_for_user(websocket)
+    agent_configs = await load_agents_for_user(connection)
 
     if not agent_configs:
         raise NoAgentAvailableError(
@@ -87,13 +88,13 @@ async def build_agent(llm: BaseLanguageModel, websocket: WebSocket) -> tuple[Com
 
     if len(agent_configs) == 1:
         agent_cfg = agent_configs[0]
-        tools = await _load_mcp_tools(agent_cfg, websocket)
+        tools = await _load_mcp_tools(agent_cfg, connection)
         graph = create_child_agent(llm, tools, checkpointer, agent_cfg)
         return graph, [{"name": agent_cfg.name, "status": "active"}]
 
     # Multi-agent setup
     logging.info(f"Multi-agent setup detected, creating supervisor with {len(agent_configs)} agents.")
-    child_agents, agents_metadata = await _build_child_agents(llm, agent_configs, checkpointer, websocket)
+    child_agents, agents_metadata = await _build_child_agents(llm, agent_configs, checkpointer, connection)
 
     if not child_agents:
         logging.error("Failed to create any child agents due to MCP connection issues")
@@ -121,7 +122,7 @@ async def _build_child_agents(
     llm: BaseLanguageModel,
     agent_configs: list[AgentConfig],
     checkpointer: Checkpointer,
-    websocket: WebSocket,
+    connection: HTTPConnection,
 ) -> tuple[list[ChildAgent], list[dict]]:
     """
     Attempt to build a child agent for each config, collecting successes and failures.
@@ -134,7 +135,7 @@ async def _build_child_agents(
 
     for agent_cfg in agent_configs:
         try:
-            tools = await _load_mcp_tools(agent_cfg, websocket)
+            tools = await _load_mcp_tools(agent_cfg, connection)
             child_agents.append(ChildAgent(
                 config=agent_cfg,
                 agent=create_child_agent(llm, tools, checkpointer, agent_cfg),
@@ -158,7 +159,7 @@ async def _build_child_agents(
 async def reload_agent_tools(
     llm: BaseLanguageModel,
     agent_cfg: AgentConfig,
-    websocket: WebSocket,
+    connection: HTTPConnection,
 ) -> CompiledStateGraph:
     """
     Reload MCP tools for an agent and rebuild its child agent graph.
@@ -169,7 +170,7 @@ async def reload_agent_tools(
     Args:
         llm: The language model for the agent.
         agent_cfg: The agent configuration.
-        websocket: The WebSocket connection (now with OAuth cookies set).
+        connection: The incoming connection (now with OAuth cookies set).
 
     Returns:
         The compiled child agent graph.
@@ -177,12 +178,12 @@ async def reload_agent_tools(
     Raises:
         NoAgentAvailableError: If MCP connection fails.
     """
-    checkpointer = websocket.app.memory_manager.get_checkpointer()
-    tools = await _load_mcp_tools(agent_cfg, websocket)
+    checkpointer = connection.app.memory_manager.get_checkpointer()
+    tools = await _load_mcp_tools(agent_cfg, connection)
     return create_child_agent(llm, tools, checkpointer, agent_cfg)
 
 
-async def _load_mcp_tools(agent_cfg: AgentConfig, websocket: WebSocket) -> list:
+async def _load_mcp_tools(agent_cfg: AgentConfig, connection: HTTPConnection) -> list:
     """
     Connect to the MCP server for an agent config, load tools, filter by toolset,
     and update the CRD status accordingly.
@@ -191,7 +192,7 @@ async def _load_mcp_tools(agent_cfg: AgentConfig, websocket: WebSocket) -> list:
         NoAgentAvailableError: If the MCP connection fails.
     """
 
-    mcp_client = await create_mcp_client(agent_cfg, websocket)
+    mcp_client = await create_mcp_client(agent_cfg, connection)
     
     try:
         tools = await mcp_client.list_tools()
@@ -204,7 +205,11 @@ async def _load_mcp_tools(agent_cfg: AgentConfig, websocket: WebSocket) -> list:
             _update_agent_status(agent_cfg, False, 'MCPConnectionFailed', f"Failed to load MCP tools: {error_message}")
             raise NoAgentAvailableError(
                 f"Failed to load MCP tools for agent '{agent_cfg.name}': {error_message}\n"
-                f"Please check the AI Agents configuration and ensure the MCP server is accessible."
+                f"Please check the AI Agents configuration and ensure the MCP server is accessible.",
+                public_message=(
+                    f"Failed to load MCP tools for agent '{agent_cfg.name}'. "
+                    "Check the Liz logs and the AI Agents configuration."
+                ),
             ) from eg
 
     if agent_cfg.toolset:
@@ -242,7 +247,7 @@ def needs_oauth2_login(agent_cfg: AgentConfig, mcp_client: MCPAdapter, error_mes
     )
 
 
-async def create_mcp_client(agent_config: AgentConfig, websocket: WebSocket | None = None) -> MCPAdapter:
+async def create_mcp_client(agent_config: AgentConfig, connection: HTTPConnection | None = None) -> MCPAdapter:
     """
     Create an MCP client for the agent based on the agent configuration.
     
@@ -252,7 +257,7 @@ async def create_mcp_client(agent_config: AgentConfig, websocket: WebSocket | No
     
     Args:
         agent_config: The configuration object for the agent, containing authentication details.
-        websocket: Optional WebSocket connection used to extract cookies and URL information for Rancher authentication.
+        connection: Optional HTTP or WebSocket connection used to read cookies for Rancher authentication.
                    If not provided, falls back to environment variables only.
     
     Returns:
@@ -268,9 +273,8 @@ async def create_mcp_client(agent_config: AgentConfig, websocket: WebSocket | No
     oauth2_auth = None
 
     if agent_config.authentication == AuthenticationType.RANCHER:
-        if websocket:
-            cookies = websocket.cookies
-            token = os.environ.get("RANCHER_API_TOKEN", cookies.get("R_SESS", ""))
+        if connection:
+            token = rancher_token(connection)
         else:
             token = os.environ.get("RANCHER_API_TOKEN", "")
         
@@ -304,7 +308,7 @@ async def create_mcp_client(agent_config: AgentConfig, websocket: WebSocket | No
         mcp_url = agent_config.mcp_url
 
         cookie_name = get_oauth_cookie_names(agent_config.name)["access_token"]
-        oauth_token = websocket.cookies.get(cookie_name) if websocket else None
+        oauth_token = connection.cookies.get(cookie_name) if connection else None
 
         mcp_url = agent_config.mcp_url
         oauth2_auth = _OAuth2BearerAuth(oauth_token)
@@ -375,7 +379,7 @@ def _update_agent_status(agent_cfg: AgentConfig, is_ready: bool, reason: str, me
         logging.error(f"Failed to update status for AIAgentConfig '{agent_cfg.name}': {str(e)}")
 
 
-async def _load_agents_for_user(websocket: WebSocket) -> list[AgentConfig]:
+async def load_agents_for_user(connection: HTTPConnection) -> list[AgentConfig]:
     """
     Load the agent configs the requesting user is allowed to access.
 
@@ -390,7 +394,7 @@ async def _load_agents_for_user(websocket: WebSocket) -> list[AgentConfig]:
     if not rbac_enabled():
         return load_agent_configs()
 
-    token = os.environ.get("RANCHER_API_TOKEN", websocket.cookies.get("R_SESS", ""))
+    token = rancher_token(connection)
     if not token:
         raise NoAgentAvailableError(
             "Unable to determine your identity from the Rancher session. "

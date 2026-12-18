@@ -19,7 +19,7 @@ import os
 import httpx
 
 from .agent.loader import AgentConfig, _crd_to_agent_config
-from .auth import _load_rancher_url, _get_tls_verify
+from .auth import load_rancher_url, _get_tls_verify
 
 # Rancher (Steve) aggregated-API type id for AIAgentConfig.
 AGENT_STEVE_TYPE = "ai.cattle.io.aiagentconfig"
@@ -41,7 +41,7 @@ def rbac_enabled() -> bool:
 
 def _rancher_url() -> str | None:
     """Resolve the Rancher server URL (env override, else cluster setting)."""
-    return os.environ.get("RANCHER_URL", "").strip() or _load_rancher_url()
+    return os.environ.get("RANCHER_URL", "").strip() or load_rancher_url()
 
 
 async def accessible_agent_configs(token: str) -> list[AgentConfig]:
@@ -64,7 +64,7 @@ async def accessible_agent_configs(token: str) -> list[AgentConfig]:
         raise RBACError("Rancher URL is not configured and could not be resolved")
 
     url = f"{base}/v1/{AGENT_STEVE_TYPE}"
-    headers = {"Cookie": f"R_SESS={token}", "Accept": "application/json"}
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
     try:
         async with httpx.AsyncClient(timeout=5.0, verify=_get_tls_verify()) as http_client:

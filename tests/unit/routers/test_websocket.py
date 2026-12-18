@@ -6,7 +6,6 @@ from app.routers.websocket import (
     build_chat_metadata,
     _extract_streaming_text,
     _extract_interrupt_value,
-    _extract_text_from_chunk_content,
     _parse_websocket_request,
     _build_config,
     _resolve_target_agent,
@@ -14,7 +13,6 @@ from app.routers.websocket import (
     _patch_tool_result,
     _call_agent,
     _record_stopped_in_history,
-    _close_stopped_thread,
     _close_stopped_run,
     _cancel_waiting_plan,
     _send_stopped_plan_event,
@@ -24,6 +22,8 @@ from app.routers.websocket import (
 )
 from app.constants import STOP_TAG, STOP_CANCEL_REPLY, STOP_CONTEXT_REPLY, STOP_REASON_PLANNING_MANUAL, STOP_REASON_MESSAGE_MANUAL, STOP_REASON_NEW_REQUEST
 from app.services.agent._constants import NeedsOauth2
+from app.services.agent.stopped_run import close_stopped_thread as _close_stopped_thread
+from app.services.agent.streaming import extract_text_from_chunk_content as _extract_text_from_chunk_content
 from app.services.agent.supervisor import SupervisorGraph
 from app.services.oauth2.models import OAuth2Canceled
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -100,7 +100,7 @@ async def test_websocket_endpoint(mock_dependencies):
     await websocket_endpoint(mock_ws, None, mock_llm)
 
     assert mock_ws.accepted
-    mock_dependencies["build_agent"].assert_called_once_with(llm=mock_llm, websocket=mock_ws)
+    mock_dependencies["build_agent"].assert_called_once_with(llm=mock_llm, connection=mock_ws)
     mock_dependencies["call_agent"].assert_awaited_once()
 
     call_kwargs = mock_dependencies["call_agent"].call_args.kwargs
@@ -156,6 +156,22 @@ async def test_websocket_endpoint_no_agent_available(mock_dependencies):
     error_msg = mock_ws._send_queue[0]
     assert "<chat-error>" in error_msg
     assert "No agents" in error_msg
+
+
+@pytest.mark.asyncio
+async def test_websocket_endpoint_hides_the_detail_of_an_agent_failure(mock_dependencies, caplog):
+    from app.services.agent.factory import NoAgentAvailableError
+    mock_dependencies["build_agent"].side_effect = NoAgentAvailableError(
+        "Failed: GET http://10.0.0.5/mcp?token=s3cret", public_message="Failed to load tools."
+    )
+    mock_ws = MockWebSocket(messages=[])
+
+    await websocket_endpoint(mock_ws, None, MagicMock())
+
+    error_msg = mock_ws._send_queue[0]
+    assert "Failed to load tools." in error_msg
+    assert "s3cret" not in error_msg
+    assert "s3cret" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1242,7 +1258,7 @@ class TestCloseStoppedRun:
         supervisor = SupervisorGraph(graph=MagicMock(), child_agents={"rancher": child})
         config = {"configurable": {"thread_id": "t1", "request_id": "r1"}}
 
-        with patch("app.routers.websocket._close_stopped_thread", new_callable=AsyncMock) as mock_close:
+        with patch("app.services.agent.stopped_run.close_stopped_thread", new_callable=AsyncMock) as mock_close:
             await _close_stopped_run(supervisor, config)
 
         calls = mock_close.call_args_list
@@ -1258,7 +1274,7 @@ class TestCloseStoppedRun:
         agent = MagicMock()
         config = {"configurable": {"thread_id": "t1"}}
 
-        with patch("app.routers.websocket._close_stopped_thread", new_callable=AsyncMock) as mock_close:
+        with patch("app.services.agent.stopped_run.close_stopped_thread", new_callable=AsyncMock) as mock_close:
             await _close_stopped_run(agent, config)
 
         mock_close.assert_awaited_once_with(agent, config, False)

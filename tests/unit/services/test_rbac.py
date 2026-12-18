@@ -41,6 +41,17 @@ async def test_returns_scoped_agent_configs(_url, _tls):
 @pytest.mark.asyncio
 @patch("app.services.rbac._get_tls_verify", return_value=True)
 @patch("app.services.rbac._rancher_url", return_value="https://rancher.test")
+async def test_the_token_is_sent_as_a_bearer_token(_url, _tls):
+    with _mock_http() as http:
+        await accessible_agent_configs("tok")
+    headers = http.return_value.__aenter__.return_value.get.call_args.kwargs["headers"]
+    assert headers["Authorization"] == "Bearer tok"
+    assert "Cookie" not in headers
+
+
+@pytest.mark.asyncio
+@patch("app.services.rbac._get_tls_verify", return_value=True)
+@patch("app.services.rbac._rancher_url", return_value="https://rancher.test")
 async def test_disabled_agents_excluded(_url, _tls):
     items = [_steve_item("rancher"), _steve_item("legacy", enabled=False)]
     with _mock_http(items=items):

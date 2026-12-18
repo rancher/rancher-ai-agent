@@ -10,11 +10,12 @@ import app.services.auth as auth_module
 from app.services.auth import (
     _load_cacerts_ssl_context,
     _reset_cacerts_cache,
-    _load_rancher_url,
+    load_rancher_url,
     _is_tls_error,
     _get_tls_verify,
     get_user_id,
     get_user_id_from_token,
+    get_user_id_from_session_token,
 )
 
 SAMPLE_CA_PEM = """\
@@ -161,7 +162,7 @@ class TestLoadCacertsSslContext:
 
 
 # ---------------------------------------------------------------------------
-# _load_rancher_url
+# load_rancher_url
 # ---------------------------------------------------------------------------
 
 class TestLoadRancherUrl:
@@ -176,7 +177,7 @@ class TestLoadRancherUrl:
         auth_module._rancher_url = "https://cached.example.com"
         auth_module._rancher_url_loaded = True
         with patch("app.services.auth.client") as mock_client:
-            result = _load_rancher_url()
+            result = load_rancher_url()
         assert result == "https://cached.example.com"
         mock_client.CustomObjectsApi.assert_not_called()
 
@@ -184,7 +185,7 @@ class TestLoadRancherUrl:
         mock_client = self._make_k8s_mock("https://10.43.31.188")
         with patch("app.services.auth.config") as mock_config, \
              patch("app.services.auth.client", mock_client):
-            result = _load_rancher_url()
+            result = load_rancher_url()
         mock_config.load_incluster_config.assert_called_once()
         mock_client.CustomObjectsApi.return_value.get_cluster_custom_object.assert_called_once_with(
             group="management.cattle.io",
@@ -203,7 +204,7 @@ class TestLoadRancherUrl:
              patch("app.services.auth.client", mock_client):
             mock_config.ConfigException = ConfigException
             mock_config.load_incluster_config.side_effect = ConfigException("not in cluster")
-            result = _load_rancher_url()
+            result = load_rancher_url()
         mock_config.load_kube_config.assert_called_once()
         assert result == "https://10.43.31.188"
 
@@ -212,7 +213,7 @@ class TestLoadRancherUrl:
         mock_client.CustomObjectsApi.return_value.get_cluster_custom_object.return_value = {"value": ""}
         with patch("app.services.auth.config"), \
              patch("app.services.auth.client", mock_client):
-            result = _load_rancher_url()
+            result = load_rancher_url()
         assert result is None
         assert auth_module._rancher_url_loaded is True
 
@@ -221,7 +222,7 @@ class TestLoadRancherUrl:
         mock_client.CustomObjectsApi.return_value.get_cluster_custom_object.side_effect = Exception("k8s unavailable")
         with patch("app.services.auth.config"), \
              patch("app.services.auth.client", mock_client):
-            result = _load_rancher_url()
+            result = load_rancher_url()
         assert result is None
         assert auth_module._rancher_url_loaded is True
 
@@ -229,8 +230,8 @@ class TestLoadRancherUrl:
         mock_client = self._make_k8s_mock("https://10.43.31.188")
         with patch("app.services.auth.config"), \
              patch("app.services.auth.client", mock_client):
-            _load_rancher_url()
-            _load_rancher_url()
+            load_rancher_url()
+            load_rancher_url()
         assert mock_client.CustomObjectsApi.call_count == 1
 
 
@@ -291,6 +292,17 @@ class TestGetUserId:
              patch("app.services.auth._get_tls_verify", return_value=True):
             result = await get_user_id("https://rancher.example.com", "token-abc")
         assert result == "user-123"
+
+    @pytest.mark.asyncio
+    async def test_sends_the_token_as_a_bearer_token(self):
+        response = _make_response(200, {"data": [{"id": "user-123"}]})
+        mock_ctx, mock_http_client = self._patch_client(response)
+        with patch("app.services.auth.httpx.AsyncClient", return_value=mock_ctx), \
+             patch("app.services.auth._get_tls_verify", return_value=True):
+            await get_user_id("https://rancher.example.com", "token-abc")
+        headers = mock_http_client.get.call_args.kwargs["headers"]
+        assert headers["Authorization"] == "Bearer token-abc"
+        assert "Cookie" not in headers
 
     @pytest.mark.asyncio
     async def test_returns_none_on_api_error_response(self):
@@ -426,7 +438,7 @@ class TestGetUserIdFromToken:
     @pytest.mark.asyncio
     async def test_returns_none_when_cluster_lookup_fails(self):
         with patch.dict(os.environ, {}, clear=True), \
-             patch("app.services.auth._load_rancher_url", return_value=None), \
+             patch("app.services.auth.load_rancher_url", return_value=None), \
              patch("app.services.auth.get_user_id", new=AsyncMock()) as mock_get:
             result = await get_user_id_from_token({"R_SESS": "token"})
         assert result is None
@@ -435,7 +447,7 @@ class TestGetUserIdFromToken:
     @pytest.mark.asyncio
     async def test_uses_rancher_url_from_cluster_when_env_not_set(self):
         with patch.dict(os.environ, {}, clear=True), \
-             patch("app.services.auth._load_rancher_url", return_value="https://10.43.31.188"), \
+             patch("app.services.auth.load_rancher_url", return_value="https://10.43.31.188"), \
              patch("app.services.auth.get_user_id", new=AsyncMock(return_value="user-001")) as mock_get:
             await get_user_id_from_token({"R_SESS": "token"})
         mock_get.assert_called_once_with("https://10.43.31.188", "token")
@@ -443,8 +455,19 @@ class TestGetUserIdFromToken:
     @pytest.mark.asyncio
     async def test_env_var_takes_precedence_over_cluster_url(self):
         with patch.dict(os.environ, {"RANCHER_URL": "https://rancher.example.com"}), \
-             patch("app.services.auth._load_rancher_url") as mock_load, \
+             patch("app.services.auth.load_rancher_url") as mock_load, \
              patch("app.services.auth.get_user_id", new=AsyncMock(return_value="user-002")) as mock_get:
             await get_user_id_from_token({"R_SESS": "token"})
         mock_load.assert_not_called()
         mock_get.assert_called_once_with("https://rancher.example.com", "token")
+
+
+@pytest.mark.asyncio
+async def test_a_session_token_is_checked_as_given_even_when_an_api_token_is_set(monkeypatch):
+    monkeypatch.setenv("RANCHER_API_TOKEN", "service-token")
+    monkeypatch.setenv("RANCHER_URL", "https://rancher.example.com")
+
+    with patch("app.services.auth.get_user_id", AsyncMock(return_value="u-1")) as mock_get:
+        assert await get_user_id_from_session_token("caller-token") == "u-1"
+
+    mock_get.assert_awaited_once_with("https://rancher.example.com", "caller-token")

@@ -12,6 +12,10 @@ from langchain_aws import ChatBedrockConverse
 
 from .agent.loader import get_ca_cert_from_secret, build_ca_ssl_context
 
+class LLMNotConfiguredError(ValueError):
+    """The LLM provider or model is not set. The message is fixed text, safe to show to a caller."""
+
+
 class LLMManager:
     """
     Singleton manager for language model instances.
@@ -166,7 +170,7 @@ def get_active_llm() -> str:
     llm = os.environ.get("ACTIVE_LLM", "")
     
     if llm not in ["ollama", "gemini", "openai", "bedrock", "generic-openai"]:
-        raise ValueError("LLM not configured.")
+        raise LLMNotConfiguredError("LLM not configured.")
 
     return llm
 
@@ -187,7 +191,7 @@ def get_llm_model(llm: str) -> str:
         model = os.environ.get(f"{llm.upper().replace('-', '_')}_MODEL")
 
     if not model:
-        raise ValueError("LLM Model not configured.")
+        raise LLMNotConfiguredError("LLM Model not configured.")
 
     return model
 

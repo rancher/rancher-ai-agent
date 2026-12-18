@@ -1,4 +1,3 @@
-import os
 import uuid
 import logging
 import json
@@ -12,6 +11,7 @@ from ..services.agent.factory import build_agent, reload_agent_tools
 from ..services.agent.loader import load_agent_configs
 from ..services.agent.supervisor import SupervisorGraph
 from ..services.agent.planner import format_stopped_plan_event
+from ..services.agent.tracing import tracing_callbacks
 from ..services.oauth2 import handle_oauth_authentication
 from ..services.oauth2.models import OAuth2Canceled
 from dataclasses import dataclass
@@ -19,18 +19,27 @@ from fastapi import APIRouter
 from fastapi import  WebSocket, WebSocketDisconnect, Depends, status
 from starlette.websockets import WebSocketState
 from langgraph.graph.state import CompiledStateGraph
-from langfuse.langchain import CallbackHandler
 from langchain_core.language_models.llms import BaseLanguageModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import HumanMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
 from ..services.auth import get_user_id_from_token
+from ..services.agent.stopped_run import (
+    patch_tool_result as _patch_tool_result,
+    close_stopped_run as _close_stopped_run,
+    record_stopped_in_history as _record_stopped_in_history,
+    manual_stop_reason as _manual_stop_reason,
+    has_waiting_plan as _has_waiting_plan,
+)
+from ..services.agent.streaming import (
+    should_stream_text as _should_stream_text,
+    extract_streaming_text as _extract_streaming_text,
+    extract_interrupt_value as _extract_interrupt_value,
+)
 from ..constants import (
     CONTEXT_PARAMETERS_SUFFIX,
     STOP_TAG,
-    STOP_CANCEL_REPLY,
-    STOP_CONTEXT_REPLY,
-    STOP_REASON_MESSAGE_MANUAL,
     STOP_REASON_PLANNING_MANUAL,
     STOP_REASON_NEW_REQUEST,
 )
@@ -89,10 +98,10 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str = None, llm: B
     logging.debug("ws/messages connection opened")
     
     try:
-        agent, agents_metadata =  await build_agent(llm=llm, websocket=websocket) 
+        agent, agents_metadata =  await build_agent(llm=llm, connection=websocket) 
     except NoAgentAvailableError as e:
         logging.error(f"Error creating agent: {e}")
-        await websocket.send_text(f'<chat-error>{json.dumps({"message": str(e)})}</chat-error>')
+        await websocket.send_text(f'<chat-error>{json.dumps({"message": e.public_message})}</chat-error>')
         await websocket.close()
         return
 
@@ -116,9 +125,8 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str = None, llm: B
         },
     }
 
-    if os.environ.get("LANGFUSE_SECRET_KEY") and os.environ.get("LANGFUSE_PUBLIC_KEY") and os.environ.get("LANGFUSE_HOST"):
-        langfuse_handler = CallbackHandler()
-        base_config["callbacks"] = [langfuse_handler]
+    if callbacks := tracing_callbacks():
+        base_config["callbacks"] = callbacks
 
     # While an execution runs, _call_agent reads the socket to detect a new message.
     # If one arrives, the run is cancelled and that already-read message is returned
@@ -231,99 +239,7 @@ async def _handle_single_agent_oauth(
         return agent
 
 
-async def _patch_tool_result(agent: CompiledStateGraph, config: dict, error_message: str) -> None:
-    """
-    Inject a ToolMessage into the graph state so that a pending tool_use has a
-    matching tool_result. This prevents validation errors from the LLM on the
-    next invocation when a tool call was interrupted (e.g. by an OAuth2 failure).
-    """
-    state = await agent.aget_state(config=config)
-    if not state or not state.values.get("messages"):
-        return
-    last_msg = state.values["messages"][-1]
-    tool_calls = getattr(last_msg, "tool_calls", None)
-    if not tool_calls:
-        return
-    # Add a ToolMessage for each pending tool call
-    tool_messages = [
-        ToolMessage(content=error_message, tool_call_id=tc["id"], status="error")
-        for tc in tool_calls
-    ]
-    await agent.aupdate_state(config=config, values={"messages": tool_messages})
-
-
-# Planner state reset when a run is stopped, so stale subtasks are not resumed or
-# mistaken for a subtask waiting for the user's answer on the next turn.
-_STOPPED_PLANNER_STATE = {
-    "subtasks": [],
-    "results": [],
-    "awaiting_input": False,
-    "cancelled": False,
-    "retry": False,
-    "feedback": [],
-}
-
-
-async def _close_stopped_thread(agent: CompiledStateGraph, config: dict, force: bool = False) -> None:
-    """
-    Close a stopped turn in the LLM-facing ``messages`` of a thread.
-
-    Cancelling a run can leave a pending tool call or a request with no reply. Both
-    are sent back to the LLM on the next turn, which would then resume the abandoned
-    request together with the new one. This patches any pending tool call and appends
-    an AIMessage stating the request was stopped. Planner keys present in the state
-    are reset too. Threads whose last message is already a final reply are untouched,
-    unless ``force`` is set (e.g. a plan waiting for the user's answer to a question).
-    """
-    await _patch_tool_result(agent, config, STOP_CANCEL_REPLY)
-
-    state = await agent.aget_state(config=config)
-    if not state or not state.values.get("messages"):
-        return
-    last_msg = state.values["messages"][-1]
-    if not force and isinstance(last_msg, AIMessage) and not last_msg.tool_calls:
-        return
-
-    values = {
-        key: value for key, value in _STOPPED_PLANNER_STATE.items() if key in state.values
-    }
-    values["messages"] = [
-        AIMessage(
-            content=STOP_CONTEXT_REPLY,
-            id=str(uuid.uuid4()),
-            additional_kwargs={"stopped": True, "created_at": datetime.now().isoformat()},
-        )
-    ]
-    await agent.aupdate_state(config=config, values=values)
-
-
-async def _close_stopped_run(agent: CompiledStateGraph | SupervisorGraph, config: dict, force: bool = False) -> None:
-    """
-    Close a stopped run in the target thread and in the threads of its child agents.
-
-    The in-flight tool call of a supervisor or planner run lives in the child agent's
-    own thread, namespaced as ``<thread_id>::child::<agent>`` by the supervisor and
-    ``<thread_id>::planner::<agent>`` by the planner, so those are closed as well.
-    ``force`` is passed to ``_close_stopped_thread``.
-    """
-    await _close_stopped_thread(agent, config, force)
-
-    if not isinstance(agent, SupervisorGraph):
-        return
-
-    thread_id = config["configurable"]["thread_id"]
-    for name, child in agent.child_agents.items():
-        if not child or not child.agent:
-            continue
-        for namespace in ("child", "planner"):
-            child_config = {
-                **config,
-                "configurable": {**config["configurable"], "thread_id": f"{thread_id}::{namespace}::{name}"},
-            }
-            await _close_stopped_thread(child.agent, child_config, force)
-
-
-async def _send_stopped_plan_event(agent: CompiledStateGraph | SupervisorGraph, config: dict, websocket: WebSocket) -> None:
+async def _send_stopped_plan_event(agent: CompiledStateGraph | SupervisorGraph, config: RunnableConfig, websocket: WebSocket) -> None:
     """
     Notify the client that the plan in the agent's thread was cancelled by a stop.
 
@@ -337,7 +253,7 @@ async def _send_stopped_plan_event(agent: CompiledStateGraph | SupervisorGraph, 
         await websocket.send_text(event)
 
 
-async def _cancel_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, config: dict, websocket: WebSocket) -> bool:
+async def _cancel_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, config: RunnableConfig, websocket: WebSocket) -> bool:
     """
     Cancel a plan that is waiting for the user when a stop arrives while nothing runs.
 
@@ -349,12 +265,7 @@ async def _cancel_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, conf
     Returns:
         True if a plan was cancelled and a ``<message>`` was opened (the caller closes it).
     """
-    if not isinstance(agent, SupervisorGraph):
-        return False
-    state = await agent.aget_state(config=config)
-    if not state or not state.values.get("subtasks"):
-        return False
-    if not (state.interrupts or state.values.get("awaiting_input")):
+    if not await _has_waiting_plan(agent, config):
         return False
 
     await websocket.send_text("<message>")
@@ -366,52 +277,10 @@ async def _cancel_waiting_plan(agent: CompiledStateGraph | SupervisorGraph, conf
     return True
 
 
-async def _record_stopped_in_history(agent: CompiledStateGraph, config: dict, partial_text: str, reason: str) -> None:
-    """
-    Record a stopped execution in ``messages_history`` so it shows up in the chat history.
-
-    Cancelling a run skips the MessagesHistoryMiddleware hooks, so the user's
-    message may be missing from the history and the partial answer is lost.
-    This adds the request's HumanMessage (if missing) and an AIMessage with the
-    partial streamed text flagged with ``stopped=<reason>``. Only ``messages_history``
-    is updated, so the stopped turn is not sent back to the LLM.
-    """
-    state = await agent.aget_state(config=config)
-    if not state:
-        return
-
-    # messages_history is a LastValue channel: the full list must be written.
-    history = list(state.values.get("messages_history", []))
-    history_ids = {getattr(m, "id", None) for m in history}
-
-    request_id = config["configurable"].get("request_id")
-    for msg in state.values.get("messages", []):
-        if (
-            isinstance(msg, HumanMessage)
-            and msg.additional_kwargs.get("request_id") == request_id
-            and msg.id not in history_ids
-        ):
-            history.append(msg)
-
-    # A single stored message yields up to two rows in the memory endpoint (partial text, then
-    # an empty "stopped" marker). See MemoryManager.fetch_messages in services/memory.py. Keep both in sync.
-    history.append(
-        AIMessage(
-            content=partial_text,
-            additional_kwargs={
-                "stopped": reason,
-                "created_at": datetime.now().isoformat(),
-                "request_metadata": config["configurable"].get("request_metadata", {}),
-            },
-        )
-    )
-    await agent.aupdate_state(config=config, values={"messages_history": history})
-
-
 async def _call_agent(
     agent: CompiledStateGraph,
     input_data: Any,
-    config: dict,
+    config: RunnableConfig,
     websocket: WebSocket,
     open_message: bool = True,
 ) -> str | None:
@@ -472,15 +341,7 @@ async def _call_agent(
         
         # Check for plan in progress BEFORE clearing state
         is_user_stop = STOP_TAG in (_parse_websocket_request(message).tags or [])
-        reason = STOP_REASON_MESSAGE_MANUAL
-        if is_user_stop:
-            # Only use planning-stop if there's an actual plan with subtasks in progress
-            if isinstance(agent, SupervisorGraph):
-                state = await agent.aget_state(config=config)
-                if state and state.values.get("subtasks"):
-                    reason = STOP_REASON_PLANNING_MANUAL
-        else:
-            reason = STOP_REASON_NEW_REQUEST
+        reason = await _manual_stop_reason(agent, config) if is_user_stop else STOP_REASON_NEW_REQUEST
         
         await _close_stopped_run(agent, config)
         await _record_stopped_in_history(agent, config, "".join(partial_text), reason)
@@ -521,7 +382,7 @@ async def _cancel_task(task: asyncio.Task) -> None:
 async def _stream_agent_events(
     agent: CompiledStateGraph,
     input_data: Any,
-    config: dict,
+    config: RunnableConfig,
     websocket: WebSocket,
     partial_text: list[str] | None = None,
 ) -> None:
@@ -568,110 +429,6 @@ async def _stream_agent_events(
             if interrupt_value := _extract_interrupt_value(stream):
                 await websocket.send_text(interrupt_value)
 
-
-def _should_stream_text(stream: dict) -> bool:
-    """
-    Determines whether a chat model stream event should be forwarded to the WebSocket.
-
-    Returns False when:
-    - The event is tagged ``no-stream``: used by internal LLM calls (e.g. UI-tools
-      selection) that should never surface as visible text to the user.
-    - The event metadata marks it as coming from the summarization middleware
-      (``lc_source == "summarization"``): the SummarizationMiddleware compresses old
-      messages in the background and its LLM output is not part of the conversation.
-    """
-    # Internal calls tagged explicitly as non-streamable
-    if "no-stream" in stream.get("tags", []):
-        return False
-
-    # Background summarization calls from SummarizationMiddleware
-    if stream.get("metadata", {}).get("lc_source") == "summarization":
-        return False
-
-    return True
-
-
-def _extract_streaming_text(stream: dict) -> str | None:
-    """
-    Extracts text content from a chat model stream event.
-        
-    Args:
-        stream: The stream event dictionary from astream_events.
-        
-    Returns:
-        The extracted text content, or None if not applicable.
-    """
-
-    
-    chunk = stream.get("data", {}).get("chunk")
-    if not chunk or not chunk.content:
-        return None
-    
-    return _extract_text_from_chunk_content(chunk.content)
-
-def _extract_interrupt_value(stream: dict) -> str | None:
-    """
-    Extracts the interrupt value from a chain stream event.
-    
-    LangGraph sends interrupt signals through on_chain_stream events with a specific
-    structure: data.chunk is a tuple like ("updates", {"__interrupt__": [Interrupt(...)]})
-    
-    Args:
-        stream: The stream event dictionary from astream_events.
-        
-    Returns:
-        The interrupt value string if present, None otherwise.
-    """
-    data = stream.get("data")
-    if not isinstance(data, dict):
-        return None
-    
-    chunk = data.get("chunk")
-    if not isinstance(chunk, (list, tuple)) or len(chunk) < 2:
-        return None
-    
-    if chunk[0] != "updates":
-        return None
-    
-    updates = chunk[1]
-    if not isinstance(updates, dict):
-        return None
-    
-    interrupts = updates.get("__interrupt__", [])
-    if not interrupts:
-        return None
-    
-    value = interrupts[0].value
-    if value is None:
-        return None
-    if isinstance(value, dict):
-        return value.get("message") or json.dumps(value)
-    if isinstance(value, str):
-        return value or None
-    return json.dumps(value)
-    
-def _extract_text_from_chunk_content(chunk_content: Any) -> str:
-    """
-    Extracts the text content from a chunk received from the LLM.
-
-    This function handles different formats that LLMs might return:
-    1. A list of dictionaries, where each dictionary contains a 'text' key.
-       This is common for models like Gemini that might structure their output.
-    2. A single dictionary with a 'text' key.
-    3. A simple string or other direct content.
-
-    Args:
-        chunk_content: The content field from an LLM chunk.
-
-    Returns:
-        str: The extracted text content, or an empty string if no text is found.
-    """
-    if isinstance(chunk_content, list):
-        return "".join([item.get("text", "") for item in chunk_content if isinstance(item, dict)])
-    elif isinstance(chunk_content, dict) and "text" in chunk_content:
-        return chunk_content["text"]
-    
-    return str(chunk_content) if chunk_content is not None else ""
 
 def _parse_websocket_request(request: str) -> WebSocketRequest:
     """
@@ -724,7 +481,7 @@ def _parse_websocket_request(request: str) -> WebSocketRequest:
             ui_tools={}
         )
 
-def _build_config(base_config: dict, request_id: str, ws_request: WebSocketRequest) -> dict:
+def _build_config(base_config: dict, request_id: str, ws_request: WebSocketRequest) -> RunnableConfig:
     """
     Builds the configuration dictionary for an agent run.
     
@@ -741,7 +498,7 @@ def _build_config(base_config: dict, request_id: str, ws_request: WebSocketReque
     Returns:
         A configuration dictionary ready for agent.astream_events.
     """
-    config = {
+    config: RunnableConfig = {
         **base_config,
         "configurable": {**base_config["configurable"]},
         "recursion_limit": 50, # Prevent infinite recursion in case of misbehaving agents

@@ -55,7 +55,7 @@ def _reset_cacerts_cache():
     _ssl_context_loaded = False
 
 
-def _load_rancher_url() -> str | None:
+def load_rancher_url() -> str | None:
     """Load the Rancher server URL from the internal-server-url Setting in the cluster."""
     global _rancher_url, _rancher_url_loaded
 
@@ -112,7 +112,7 @@ async def get_user_id(host: str, token: str) -> str | None:
     """
     url = f"{host}/v3/users?me=true"
     headers = {
-        "Cookie": f"R_SESS={token}",
+        "Authorization": f"Bearer {token}",
         "Accept": "application/json",
     }
     for attempt in range(2):
@@ -143,6 +143,20 @@ async def get_user_id(host: str, token: str) -> str | None:
 
     return None
 
+def rancher_token(connection) -> str:
+    """
+    The Rancher token to act with for this connection.
+
+    A token the A2A authentication verified (kept in the request state) always wins,
+    so an A2A caller never runs with the deployment's RANCHER_API_TOKEN. Otherwise the
+    RANCHER_API_TOKEN env var is preferred, falling back to the R_SESS cookie.
+    """
+    verified = connection.scope.get("state", {}).get("rancher_token")
+    if isinstance(verified, str) and verified:
+        return verified
+    return os.environ.get("RANCHER_API_TOKEN", connection.cookies.get("R_SESS", ""))
+
+
 async def get_user_id_from_token(cookies) -> str | None:
     """
     Retrieves the user ID from the Rancher API using the session token extracted
@@ -153,10 +167,14 @@ async def get_user_id_from_token(cookies) -> str | None:
     if not token:
         logging.warning("R_SESS token not found")
         return None
-    
+    return await get_user_id_from_session_token(token)
+
+
+async def get_user_id_from_session_token(token: str) -> str | None:
+    """Retrieves the user ID from the Rancher API for exactly this token."""
     rancher_url = os.environ.get("RANCHER_URL", "").strip()
     if not rancher_url:
-        rancher_url = _load_rancher_url()
+        rancher_url = load_rancher_url()
     if not rancher_url:
         logging.error("Rancher URL is not configured and could not be fetched from the cluster")
         return None

@@ -6,7 +6,6 @@ from app.routers.websocket import (
     build_chat_metadata,
     _extract_streaming_text,
     _extract_interrupt_value,
-    _extract_text_from_chunk_content,
     _parse_websocket_request,
     _build_config,
     _resolve_target_agent,
@@ -14,7 +13,6 @@ from app.routers.websocket import (
     _patch_tool_result,
     _call_agent,
     _record_stopped_in_history,
-    _close_stopped_thread,
     _close_stopped_run,
     _cancel_waiting_plan,
     _send_stopped_plan_event,
@@ -24,6 +22,8 @@ from app.routers.websocket import (
 )
 from app.constants import STOP_TAG, STOP_CANCEL_REPLY, STOP_CONTEXT_REPLY, STOP_REASON_PLANNING_MANUAL, STOP_REASON_MESSAGE_MANUAL, STOP_REASON_NEW_REQUEST
 from app.services.agent._constants import NeedsOauth2
+from app.services.agent.stopped_run import close_stopped_thread as _close_stopped_thread
+from app.services.agent.streaming import extract_text_from_chunk_content as _extract_text_from_chunk_content
 from app.services.agent.supervisor import SupervisorGraph
 from app.services.oauth2.models import OAuth2Canceled
 from unittest.mock import AsyncMock, MagicMock, patch

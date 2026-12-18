@@ -75,7 +75,7 @@ async def build_agent(llm: BaseLanguageModel, connection: HTTPConnection) -> tup
 
     # Fetch only the agents the requesting user is allowed to access. On the RBAC
     # path this is a single scoped call to Rancher (no full CRD listing).
-    agent_configs = await _load_agents_for_user(connection)
+    agent_configs = await load_agents_for_user(connection)
 
     if not agent_configs:
         raise NoAgentAvailableError(
@@ -375,7 +375,7 @@ def _update_agent_status(agent_cfg: AgentConfig, is_ready: bool, reason: str, me
         logging.error(f"Failed to update status for AIAgentConfig '{agent_cfg.name}': {str(e)}")
 
 
-async def _load_agents_for_user(connection: HTTPConnection) -> list[AgentConfig]:
+async def load_agents_for_user(connection: HTTPConnection) -> list[AgentConfig]:
     """
     Load the agent configs the requesting user is allowed to access.
 

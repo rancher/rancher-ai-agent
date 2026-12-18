@@ -39,13 +39,13 @@ from ..agent.stopped_run import (
 from ..agent.supervisor import SupervisorGraph
 from ..agent.tracing import tracing_callbacks
 from ..llm import LLMNotConfiguredError
-from .card import MARKDOWN
 from ..agent.streaming import (
     extract_custom_event_text,
     extract_interrupt_value,
     extract_streaming_text,
     should_stream_text,
 )
+from .card import MARKDOWN
 
 ARTIFACT_ID = "response"
 

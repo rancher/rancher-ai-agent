@@ -2,7 +2,6 @@
 
 import logging
 import os
-from collections.abc import Mapping
 
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers import DefaultRequestHandlerV2
@@ -19,9 +18,8 @@ from ..services.a2a.auth import A2AAuthMiddleware
 from ..services.a2a.card import A2A_PATH, build_agent_card, build_public_card
 from ..services.a2a.executor import LizExecutor, RancherCallContextBuilder
 from ..services.a2a.store import create_task_store
-from ..services.agent.factory import _load_agents_for_user as load_agents_for_user
-from ..services.auth import _load_rancher_url as load_cluster_rancher_url
-from ..services.auth import get_user_id_from_token
+from ..services.agent.factory import load_agents_for_user
+from ..services.auth import get_user_id_from_token, load_rancher_url
 
 
 def a2a_enabled() -> bool:
@@ -34,11 +32,7 @@ def _base_url() -> str:
 
 def _rancher_url() -> str | None:
     """The Rancher URL, found the same way the rest of Liz finds it."""
-    return os.environ.get("RANCHER_URL", "").strip() or load_cluster_rancher_url()
-
-
-async def _resolve_user(cookies: Mapping[str, str]) -> str | None:
-    return await get_user_id_from_token(cookies)
+    return os.environ.get("RANCHER_URL", "").strip() or load_rancher_url()
 
 
 def mount_a2a(app: FastAPI) -> None:
@@ -77,4 +71,4 @@ def mount_a2a(app: FastAPI) -> None:
             handler, rpc_url=A2A_PATH, context_builder=RancherCallContextBuilder()
         ),
     )
-    app.add_middleware(A2AAuthMiddleware, path_prefix=A2A_PATH, resolve_user=_resolve_user)
+    app.add_middleware(A2AAuthMiddleware, path_prefix=A2A_PATH, resolve_user=get_user_id_from_token)

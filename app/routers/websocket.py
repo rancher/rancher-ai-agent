@@ -20,32 +20,26 @@ from fastapi import  WebSocket, WebSocketDisconnect, Depends, status
 from starlette.websockets import WebSocketState
 from langgraph.graph.state import CompiledStateGraph
 from langchain_core.language_models.llms import BaseLanguageModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
 from ..services.auth import get_user_id_from_token
 from ..services.agent.stopped_run import (
     patch_tool_result as _patch_tool_result,
-    close_stopped_thread as _close_stopped_thread,
     close_stopped_run as _close_stopped_run,
     record_stopped_in_history as _record_stopped_in_history,
     manual_stop_reason as _manual_stop_reason,
     has_waiting_plan as _has_waiting_plan,
-    STOPPED_PLANNER_STATE as _STOPPED_PLANNER_STATE,
 )
 from ..services.agent.streaming import (
     should_stream_text as _should_stream_text,
     extract_streaming_text as _extract_streaming_text,
     extract_interrupt_value as _extract_interrupt_value,
-    extract_text_from_chunk_content as _extract_text_from_chunk_content,
 )
 from ..constants import (
     CONTEXT_PARAMETERS_SUFFIX,
     STOP_TAG,
-    STOP_CANCEL_REPLY,
-    STOP_CONTEXT_REPLY,
-    STOP_REASON_MESSAGE_MANUAL,
     STOP_REASON_PLANNING_MANUAL,
     STOP_REASON_NEW_REQUEST,
 )

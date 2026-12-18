@@ -149,6 +149,8 @@ async def record_stopped_in_history(agent: CompiledStateGraph, config: RunnableC
     is updated, so the stopped turn is not sent back to the LLM.
     """
     state = await agent.aget_state(config=config)
+    if not state:
+        return
 
     # messages_history is a LastValue channel: the full list must be written.
     history = list(state.values.get("messages_history", []))

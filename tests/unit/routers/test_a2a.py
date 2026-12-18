@@ -103,7 +103,7 @@ def test_extended_card_offers_oauth_too(enabled):
 def test_the_rancher_url_falls_back_to_the_cluster_setting(enabled, monkeypatch):
     monkeypatch.delenv("RANCHER_URL")
 
-    with patch("app.routers.a2a.load_cluster_rancher_url", return_value="https://internal.example.com"):
+    with patch("app.routers.a2a.load_rancher_url", return_value="https://internal.example.com"):
         card = _client().get(CARD_PATH).json()
 
     flow = card["securitySchemes"]["rancherOAuth"]["oauth2SecurityScheme"]["flows"]["authorizationCode"]
@@ -113,7 +113,7 @@ def test_the_rancher_url_falls_back_to_the_cluster_setting(enabled, monkeypatch)
 def test_a2a_stays_off_without_a_rancher_url(enabled, monkeypatch, caplog):
     monkeypatch.delenv("RANCHER_URL")
 
-    with patch("app.routers.a2a.load_cluster_rancher_url", return_value=None), caplog.at_level("WARNING"):
+    with patch("app.routers.a2a.load_rancher_url", return_value=None), caplog.at_level("WARNING"):
         response = _client().get(CARD_PATH)
 
     assert response.status_code == 404
@@ -123,7 +123,7 @@ def test_a2a_stays_off_without_a_rancher_url(enabled, monkeypatch, caplog):
 def test_a_blank_rancher_url_counts_as_unset(enabled, monkeypatch):
     monkeypatch.setenv("RANCHER_URL", "  ")
 
-    with patch("app.routers.a2a.load_cluster_rancher_url", return_value=None):
+    with patch("app.routers.a2a.load_rancher_url", return_value=None):
         assert _client().get(CARD_PATH).status_code == 404
 
 

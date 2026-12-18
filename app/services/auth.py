@@ -55,7 +55,7 @@ def _reset_cacerts_cache():
     _ssl_context_loaded = False
 
 
-def _load_rancher_url() -> str | None:
+def load_rancher_url() -> str | None:
     """Load the Rancher server URL from the internal-server-url Setting in the cluster."""
     global _rancher_url, _rancher_url_loaded
 
@@ -156,7 +156,7 @@ async def get_user_id_from_token(cookies) -> str | None:
     
     rancher_url = os.environ.get("RANCHER_URL", "").strip()
     if not rancher_url:
-        rancher_url = _load_rancher_url()
+        rancher_url = load_rancher_url()
     if not rancher_url:
         logging.error("Rancher URL is not configured and could not be fetched from the cluster")
         return None

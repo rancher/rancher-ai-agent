@@ -7,7 +7,7 @@ and fails closed when nothing/nobody is accessible.
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 
-from app.services.agent.factory import build_agent, _load_agents_for_user
+from app.services.agent.factory import build_agent, load_agents_for_user
 from app.services.agent._constants import NoAgentAvailableError
 from app.services.agent.loader import AgentConfig
 
@@ -32,7 +32,7 @@ def _websocket():
 
 
 # ---------------------------------------------------------------------------
-# _load_agents_for_user
+# load_agents_for_user
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -42,7 +42,7 @@ async def test_load_agents_scoped_to_user():
     with patch("app.services.agent.factory.rbac_enabled", return_value=True), \
          patch("app.services.agent.factory.accessible_agent_configs",
                AsyncMock(return_value=[_agent("rancher")])):
-        result = await _load_agents_for_user(ws)
+        result = await load_agents_for_user(ws)
     assert [c.name for c in result] == ["rancher"]
 
 
@@ -55,7 +55,7 @@ async def test_load_agents_rbac_error_raises():
          patch("app.services.agent.factory.accessible_agent_configs",
                AsyncMock(side_effect=RBACError("down"))):
         with pytest.raises(NoAgentAvailableError):
-            await _load_agents_for_user(ws)
+            await load_agents_for_user(ws)
 
 
 @pytest.mark.asyncio
@@ -66,7 +66,7 @@ async def test_load_agents_no_token_raises(monkeypatch):
     ws.cookies = {}
     with patch("app.services.agent.factory.rbac_enabled", return_value=True):
         with pytest.raises(NoAgentAvailableError):
-            await _load_agents_for_user(ws)
+            await load_agents_for_user(ws)
 
 
 @pytest.mark.asyncio
@@ -76,7 +76,7 @@ async def test_load_agents_rbac_disabled_uses_full_roster():
     with patch("app.services.agent.factory.rbac_enabled", return_value=False), \
          patch("app.services.agent.factory.load_agent_configs",
                return_value=[_agent("rancher"), _agent("security")]):
-        result = await _load_agents_for_user(ws)
+        result = await load_agents_for_user(ws)
     assert {c.name for c in result} == {"rancher", "security"}
 
 
@@ -124,14 +124,14 @@ async def test_build_agent_only_builds_accessible_agents(
 
 
 @pytest.mark.asyncio
-async def test_load_agents_for_user_accepts_http_request():
+async def testload_agents_for_user_accepts_http_request():
     request = _http_request("R_SESS=http-token")
     accessible = AsyncMock(return_value=[_agent("rancher")])
     with patch("app.services.agent.factory.rbac_enabled", return_value=True), \
          patch("app.services.agent.factory.accessible_agent_configs", accessible), \
          patch.dict("os.environ", {}, clear=False) as env:
         env.pop("RANCHER_API_TOKEN", None)
-        result = await _load_agents_for_user(request)
+        result = await load_agents_for_user(request)
 
     accessible.assert_awaited_once_with("http-token")
     assert [a.name for a in result] == ["rancher"]

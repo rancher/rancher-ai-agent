@@ -857,3 +857,39 @@ async def test_close_mcp_sessions_without_sessions_is_noop():
     websocket = MagicMock()
     websocket.state = SimpleNamespace()
     await close_mcp_sessions(websocket)
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._update_agent_status')
+async def test_load_mcp_tools_keeps_real_session_open_after_list_tools(mock_update_status):
+    """Verify tool calls reuse the session that listed the tools, with a real MCPAdapter.
+
+    ``MCPAdapter.list_tools()`` enters and exits ``async with self`` itself. That nested exit
+    must not close the session held for the WebSocket. It doesn't, because ``fastmcp.Client``
+    counts nested contexts. This test catches it if a FastMCP or langchain upgrade changes that.
+    """
+    from fastmcp import FastMCP, Client
+    from langchain.mcp import MCPAdapter
+
+    server = FastMCP("test")
+
+    @server.tool
+    def ping() -> str:
+        return "pong"
+
+    adapter = MCPAdapter(Client(server))
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+
+    with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
+        tools = await _load_mcp_tools(MagicMock(toolset=None), websocket)
+
+    assert adapter.client.is_connected()
+    listing_session = adapter.client.session
+
+    result = await tools[0].ainvoke({})
+    assert result[0]["text"] == "pong"
+    assert adapter.client.session is listing_session
+
+    await close_mcp_sessions(websocket)
+    assert not adapter.client.is_connected()

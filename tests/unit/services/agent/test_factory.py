@@ -6,7 +6,8 @@ Tests agent creation and MCP tool setup.
 import pytest
 import os
 from unittest.mock import MagicMock, AsyncMock, patch
-from contextlib import AsyncExitStack
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 from app.services.agent.factory import (
     build_agent,
@@ -16,8 +17,16 @@ from app.services.agent.factory import (
     _load_mcp_tools,
     _OAuth2BearerAuth,
     needs_oauth2_login,
+    close_mcp_sessions,
 )
 from app.services.agent.loader import AuthenticationType
+
+
+def _mock_mcp_adapter():
+    """An MCPAdapter mock; MagicMock already supports ``async with``. Held sessions are closed with ``client.close()``."""
+    adapter = MagicMock()
+    adapter.client.close = AsyncMock()
+    return adapter
 
 
 @pytest.fixture(autouse=True)
@@ -105,7 +114,7 @@ async def test_build_agent_three_agents(mock_update_status, mock_create_client, 
     mock_load_configs.return_value = [mock_config1, mock_config2, mock_config3]
     
     # Mock MCP client
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_tools = [MagicMock()]
     mock_client_instance.list_tools = AsyncMock(return_value=mock_tools)
     mock_create_client.return_value = mock_client_instance
@@ -188,7 +197,7 @@ async def test_build_agent_filters_tools_by_toolset(mock_update_status, mock_cre
     
     all_tools = [tool_rancher_core, tool_rancher_extensions, tool_fleet, tool_no_toolset]
     
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_client_instance.list_tools = AsyncMock(return_value=all_tools)
     mock_create_client.return_value = mock_client_instance
     
@@ -264,14 +273,14 @@ async def test_build_agent_one_fails_mcp_connection(mock_update_status, mock_cre
     
     # Mock MCP client - first one fails, others succeed
     # Create three different client instances
-    mock_client_fail = MagicMock()
+    mock_client_fail = _mock_mcp_adapter()
     mock_client_fail.list_tools = AsyncMock(side_effect=Exception("Connection refused: invalid MCP URL"))
     
-    mock_client_success1 = MagicMock()
+    mock_client_success1 = _mock_mcp_adapter()
     mock_tools = [MagicMock()]
     mock_client_success1.list_tools = AsyncMock(return_value=mock_tools)
     
-    mock_client_success2 = MagicMock()
+    mock_client_success2 = _mock_mcp_adapter()
     mock_client_success2.list_tools = AsyncMock(return_value=mock_tools)
     
     # Return different clients on each call
@@ -341,7 +350,7 @@ async def test_build_agent_all_fail_mcp_connection(mock_update_status, mock_crea
     mock_load_configs.return_value = [mock_config1, mock_config2]
     
     # Mock MCP client - all fail
-    mock_client_fail = MagicMock()
+    mock_client_fail = _mock_mcp_adapter()
     mock_client_fail.list_tools = AsyncMock(side_effect=Exception("Connection refused: invalid MCP URL"))
     
     mock_create_client.return_value = mock_client_fail
@@ -501,7 +510,7 @@ async def test_load_mcp_tools_success(mock_update_status, mock_create_client):
     mock_config.name = "TestAgent"
     mock_config.toolset = None
     
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_tools = [MagicMock()]
     mock_client_instance.list_tools = AsyncMock(return_value=mock_tools)
     mock_create_client.return_value = mock_client_instance
@@ -524,7 +533,7 @@ async def test_load_mcp_tools_mcp_failure(mock_update_status, mock_create_client
     mock_config = MagicMock()
     mock_config.name = "TestAgent"
     
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_client_instance.list_tools = AsyncMock(side_effect=Exception("Connection failed"))
     mock_create_client.return_value = mock_client_instance
     
@@ -567,7 +576,7 @@ async def test_load_mcp_tools_filters_by_toolset(mock_update_status, mock_create
     tool_no_meta.name = "generic_tool"
     tool_no_meta.metadata = {}
 
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_client_instance.list_tools = AsyncMock(return_value=[tool_matching, tool_other, tool_multi_after, tool_multi_before, tool_no_meta])
     mock_create_client.return_value = mock_client_instance
 
@@ -756,7 +765,7 @@ async def test_load_mcp_tools_oauth2_unauthorized_raises_needs_oauth2(mock_updat
 
     auth = _OAuth2BearerAuth(None)
     auth.unauthorized = True
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_client_instance.oauth2_auth = auth
     mock_client_instance.list_tools = AsyncMock(side_effect=Exception("Server returned an error response"))
     mock_create_client.return_value = mock_client_instance
@@ -776,7 +785,7 @@ async def test_load_mcp_tools_oauth2_other_error_raises_no_agent(mock_update_sta
     mock_config.name = "TestAgent"
     mock_config.authentication = AuthenticationType.OAUTH2
 
-    mock_client_instance = MagicMock()
+    mock_client_instance = _mock_mcp_adapter()
     mock_client_instance.oauth2_auth = _OAuth2BearerAuth("tok")
     mock_client_instance.list_tools = AsyncMock(side_effect=Exception("Server returned an error response"))
     mock_create_client.return_value = mock_client_instance
@@ -798,3 +807,310 @@ def test_needs_oauth2_login_ignores_non_oauth2_agents():
     assert needs_oauth2_login(oauth2_cfg, mock_client, "Server returned an error response") is True
     assert needs_oauth2_login(none_cfg, mock_client, "Server returned an error response") is False
     assert needs_oauth2_login(none_cfg, mock_client, "401 Unauthorized") is False
+
+
+# ============================================================================
+# Held MCP session Tests
+# ============================================================================
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.create_mcp_client')
+@patch('app.services.agent.factory._update_agent_status')
+async def test_load_mcp_tools_holds_session_until_websocket_closes(mock_update_status, mock_create_client):
+    """Verify the MCP session that listed the tools stays open until the WebSocket's sessions are closed."""
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None)
+    adapter = _mock_mcp_adapter()
+    adapter.list_tools = AsyncMock(return_value=[MagicMock()])
+    mock_create_client.return_value = adapter
+
+    await _load_mcp_tools(mock_config, websocket)
+
+    adapter.__aenter__.assert_awaited_once()
+    adapter.client.close.assert_not_awaited()
+
+    await close_mcp_sessions(websocket)
+    adapter.client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.create_mcp_client')
+@patch('app.services.agent.factory._update_agent_status')
+async def test_load_mcp_tools_closes_session_when_listing_fails(mock_update_status, mock_create_client):
+    """Verify a failed listing closes the adapter instead of leaving it open for the WebSocket."""
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    adapter = _mock_mcp_adapter()
+    adapter.list_tools = AsyncMock(side_effect=Exception("boom"))
+    mock_create_client.return_value = adapter
+
+    with pytest.raises(NoAgentAvailableError):
+        await _load_mcp_tools(MagicMock(authentication=AuthenticationType.NONE), websocket)
+
+    adapter.client.close.assert_awaited_once()
+    await close_mcp_sessions(websocket)
+    adapter.client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.create_mcp_client')
+@patch('app.services.agent.factory._update_agent_status')
+async def test_reloading_tools_replaces_and_closes_previous_session(mock_update_status, mock_create_client):
+    """Verify reloading an agent's tools (e.g. after OAuth2 refresh) closes its stale session
+    instead of holding both open until the WebSocket disconnects."""
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None)
+    mock_config.name = "TestAgent"
+    other_config = MagicMock(toolset=None)
+    other_config.name = "OtherAgent"
+    old_adapter, new_adapter, other_adapter = _mock_mcp_adapter(), _mock_mcp_adapter(), _mock_mcp_adapter()
+    for adapter in (old_adapter, new_adapter, other_adapter):
+        adapter.list_tools = AsyncMock(return_value=[MagicMock()])
+
+    mock_create_client.return_value = old_adapter
+    await _load_mcp_tools(mock_config, websocket)
+    mock_create_client.return_value = other_adapter
+    await _load_mcp_tools(other_config, websocket)
+    mock_create_client.return_value = new_adapter
+    await _load_mcp_tools(mock_config, websocket)
+
+    old_adapter.client.close.assert_awaited_once()
+    new_adapter.client.close.assert_not_awaited()
+    other_adapter.client.close.assert_not_awaited()
+
+    await close_mcp_sessions(websocket)
+    old_adapter.client.close.assert_awaited_once()
+    new_adapter.client.close.assert_awaited_once()
+    other_adapter.client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.create_mcp_client')
+@patch('app.services.agent.factory._update_agent_status')
+async def test_failed_reload_keeps_previous_session(mock_update_status, mock_create_client):
+    """Verify a failed reload leaves the agent's current session in place."""
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None, authentication=AuthenticationType.NONE)
+    mock_config.name = "TestAgent"
+    old_adapter, failing_adapter = _mock_mcp_adapter(), _mock_mcp_adapter()
+    old_adapter.list_tools = AsyncMock(return_value=[MagicMock()])
+    failing_adapter.list_tools = AsyncMock(side_effect=Exception("boom"))
+
+    mock_create_client.return_value = old_adapter
+    await _load_mcp_tools(mock_config, websocket)
+    mock_create_client.return_value = failing_adapter
+    with pytest.raises(NoAgentAvailableError):
+        await _load_mcp_tools(mock_config, websocket)
+
+    old_adapter.client.close.assert_not_awaited()
+    await close_mcp_sessions(websocket)
+    old_adapter.client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_close_mcp_sessions_without_sessions_is_noop():
+    """Verify closing a WebSocket that never held an MCP session does nothing."""
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    await close_mcp_sessions(websocket)
+
+
+@asynccontextmanager
+async def _serve_over_http(server):
+    """Run a FastMCP server over streamable HTTP on a free local port and yield its MCP URL."""
+    import asyncio
+    import socket
+    import uvicorn
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    http_server = uvicorn.Server(uvicorn.Config(server.http_app(), host="127.0.0.1", port=port, log_level="error"))
+    task = asyncio.create_task(http_server.serve())
+    try:
+        while not http_server.started:
+            if task.done():
+                task.result()
+            await asyncio.sleep(0.05)
+        yield f"http://127.0.0.1:{port}/mcp"
+    finally:
+        http_server.should_exit = True
+        await task
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._update_agent_status')
+async def test_tool_call_sends_mcp_param_headers_on_held_session(mock_update_status):
+    """Verify tool calls run on the session that listed the tools, so x-mcp-header arguments
+    are sent as Mcp-Param-* headers, with a real MCPAdapter over HTTP.
+
+    The MCP SDK keeps the argument-to-header map on the session that listed the tools. A call
+    on any other session omits the header and the server rejects it with HeaderMismatch (-32020).
+    ``MCPAdapter.list_tools()`` also exits its own ``async with self``, which must not close the
+    held session; this catches it if a FastMCP or langchain upgrade changes that.
+    """
+    from fastmcp import FastMCP, Client
+    from fastmcp.server.dependencies import get_http_headers
+    from langchain.mcp import MCPAdapter
+    from mcp.shared.exceptions import MCPError
+    from pydantic import Field
+    from typing import Annotated
+
+    server = FastMCP("test")
+
+    @server.tool
+    def whoami(owner: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Owner"})]) -> str:
+        """Return the Mcp-Param-Owner header the server received."""
+        return get_http_headers().get("mcp-param-owner", "<missing>")
+
+    async with _serve_over_http(server) as url:
+        adapter = MCPAdapter(Client(url))
+        websocket = MagicMock()
+        websocket.state = SimpleNamespace()
+
+        with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
+            tools = await _load_mcp_tools(MagicMock(toolset=None), websocket)
+
+        assert adapter.client.is_connected()
+        listing_session = adapter.client.session
+
+        result = await tools[0].ainvoke({"owner": "rancher"})
+        assert result[0]["text"] == "rancher"
+        assert adapter.client.session is listing_session
+
+        # Without the held session the call fails: a session that never listed the tool omits the header.
+        async with Client(url) as fresh_client:
+            with pytest.raises(MCPError, match="Mcp-Param-Owner header is missing"):
+                await fresh_client.call_tool("whoami", {"owner": "rancher"})
+
+        await close_mcp_sessions(websocket)
+        assert not adapter.client.is_connected()
+
+
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._update_agent_status')
+async def test_tool_call_reopens_session_after_connection_dropped(mock_update_status):
+    """Verify a tool call reopens the held session when its connection dropped (e.g. the MCP server was down).
+
+    FastMCP won't open a new session while the dropped one is still held, so without reopening
+    every later call fails with "nesting counter should be 0".
+    """
+    from fastmcp import FastMCP, Client
+    from langchain.mcp import MCPAdapter
+
+    server = FastMCP("test")
+
+    @server.tool
+    def ping() -> str:
+        return "pong"
+
+    adapter = MCPAdapter(Client(server))
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None)
+    mock_config.name = "TestAgent"
+
+    with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
+        tools = await _load_mcp_tools(mock_config, websocket)
+
+    # End the session's background task, as a dropped connection does.
+    state = adapter.client._session_state
+    state.stop_event.set()
+    await state.session_task
+    assert not adapter.client.is_connected()
+
+    result = await tools[0].ainvoke({})
+    assert result[0]["text"] == "pong"
+    assert adapter.client.is_connected()
+
+    await close_mcp_sessions(websocket)
+    assert not adapter.client.is_connected()
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._update_agent_status')
+async def test_tool_call_reopens_session_the_server_no_longer_knows(mock_update_status):
+    """Verify a tool call rejected because the MCP server lost the session (e.g. it restarted quickly)
+    returns the error, asks the model to call it again, and opens a new session so that call works."""
+    from fastmcp import FastMCP, Client
+    from langchain.mcp import MCPAdapter
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import INVALID_REQUEST
+
+    server = FastMCP("test")
+
+    @server.tool
+    def ping() -> str:
+        return "pong"
+
+    adapter = MCPAdapter(Client(server))
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None)
+    mock_config.name = "TestAgent"
+
+    with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
+        tools = await _load_mcp_tools(mock_config, websocket)
+    expired_session = adapter.client.session
+
+    # The restarted server rejects every request on the old session.
+    rejected = AsyncMock(side_effect=MCPError(INVALID_REQUEST, "Session terminated"))
+    with patch.object(expired_session, "call_tool", rejected):
+        result = await tools[0].ainvoke({})
+
+    rejected.assert_awaited_once()
+    assert "JSON-RPC error -32600" in result[0]["text"]
+    assert "Call the tool again" in result[0]["text"]
+
+    result = await tools[0].ainvoke({})
+    assert result[0]["text"] == "pong"
+    assert adapter.client.session is not expired_session
+
+    await close_mcp_sessions(websocket)
+    assert not adapter.client.is_connected()
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._update_agent_status')
+async def test_reopen_closes_new_session_when_listing_tools_fails(mock_update_status):
+    """Verify a reopened session whose tool listing fails is closed, so the next call reopens it again
+    instead of using a session without the x-mcp-header map."""
+    from fastmcp import FastMCP, Client
+    from langchain.mcp import MCPAdapter
+
+    server = FastMCP("test")
+
+    @server.tool
+    def ping() -> str:
+        return "pong"
+
+    adapter = MCPAdapter(Client(server))
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None)
+    mock_config.name = "TestAgent"
+
+    with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
+        tools = await _load_mcp_tools(mock_config, websocket)
+
+    # End the session's background task, as a dropped connection does.
+    state = adapter.client._session_state
+    state.stop_event.set()
+    await state.session_task
+
+    failing_list = AsyncMock(side_effect=RuntimeError("protocol error"))
+    with patch.object(adapter.client, "list_tools", failing_list):
+        await tools[0].ainvoke({})
+    failing_list.assert_awaited_once()
+    assert not adapter.client.is_connected()
+
+    result = await tools[0].ainvoke({})
+    assert result[0]["text"] == "pong"
+    assert adapter.client.is_connected()
+
+    await close_mcp_sessions(websocket)

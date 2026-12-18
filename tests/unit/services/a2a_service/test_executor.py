@@ -112,6 +112,19 @@ def test_requires_auth_when_the_only_agent_needs_oauth2(harness):
     assert "github" in _status_text(task)
 
 
+def test_the_detail_of_an_agent_failure_is_not_shown_to_the_caller(harness):
+    from app.services.agent._constants import NoAgentAvailableError
+    h = harness(FakeGraph())
+    h.build.side_effect = NoAgentAvailableError(
+        "Failed: GET http://10.0.0.5/mcp?token=s3cret", public_message="Failed to load tools. See the Liz logs."
+    )
+
+    task = _task(h.send("hi"))
+
+    assert _state(task) == "TASK_STATE_FAILED"
+    assert _status_text(task) == "Failed to load tools. See the Liz logs."
+
+
 def test_requires_auth_when_building_the_agent_needs_oauth2(harness):
     from types import SimpleNamespace
     from app.services.agent._constants import NeedsOauth2

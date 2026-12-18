@@ -8,8 +8,16 @@ INTERRUPT_CANCEL_MESSAGE = "tool execution cancelled by the user"
 SUBTASK_FAILED_MARKER = "SUBTASK_FAILED"
 
 class NoAgentAvailableError(Exception):
-    """Exception raised when loading MCP tools fails."""
-    pass
+    """No agent could be made available to the caller.
+
+    The message may carry detail from a failed connection (hosts, ports, response
+    text), which suits the logs and the chat UI. ``public_message`` is what may be
+    shown to any other caller; pass it whenever the message carries such detail.
+    """
+
+    def __init__(self, message: str, public_message: str | None = None):
+        super().__init__(message)
+        self.public_message = public_message or message
 
 class NeedsOauth2(Exception):
     """Exception raised when OAuth2 authentication is required."""

@@ -539,6 +539,31 @@ async def test_load_mcp_tools_mcp_failure(mock_update_status, mock_create_client
 @pytest.mark.asyncio
 @patch('app.services.agent.factory.create_mcp_client')
 @patch('app.services.agent.factory._update_agent_status')
+async def test_load_mcp_tools_failure_keeps_the_detail_out_of_the_public_message(mock_update_status, mock_create_client):
+    mock_config = MagicMock()
+    mock_config.name = "TestAgent"
+    mock_client_instance = MagicMock()
+    mock_client_instance.list_tools = AsyncMock(side_effect=Exception("GET http://10.0.0.5:8080/mcp?token=s3cret failed"))
+    mock_create_client.return_value = mock_client_instance
+
+    with pytest.raises(NoAgentAvailableError) as exc_info:
+        await _load_mcp_tools(mock_config, MagicMock())
+
+    assert "s3cret" in str(exc_info.value)
+    assert "TestAgent" in exc_info.value.public_message
+    assert "s3cret" not in exc_info.value.public_message
+    assert "10.0.0.5" not in exc_info.value.public_message
+
+
+def test_a_no_agent_error_without_a_public_message_shows_its_own_text():
+    error = NoAgentAvailableError("No AI agents are available for your role.")
+
+    assert error.public_message == "No AI agents are available for your role."
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.create_mcp_client')
+@patch('app.services.agent.factory._update_agent_status')
 async def test_load_mcp_tools_filters_by_toolset(mock_update_status, mock_create_client):
     """Verify _load_mcp_tools filters tools by toolset when configured."""
     mock_websocket = MagicMock()

@@ -127,7 +127,8 @@ class LizExecutor(AgentExecutor):
         try:
             graph, agents = await self._build(llm=llm, connection=connection)
         except NoAgentAvailableError as e:
-            await updater.failed(_text(updater, str(e)))
+            logging.error("A2A task %s: no agent available: %s", context.task_id, e)
+            await updater.failed(_text(updater, e.public_message))
             return
         except NeedsOauth2 as e:  # the only agent's MCP server wants the user to sign in
             await updater.requires_auth(_text(updater, _auth_message(e.agent_cfg.name)))

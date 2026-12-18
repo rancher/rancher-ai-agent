@@ -205,7 +205,11 @@ async def _load_mcp_tools(agent_cfg: AgentConfig, connection: HTTPConnection) ->
             _update_agent_status(agent_cfg, False, 'MCPConnectionFailed', f"Failed to load MCP tools: {error_message}")
             raise NoAgentAvailableError(
                 f"Failed to load MCP tools for agent '{agent_cfg.name}': {error_message}\n"
-                f"Please check the AI Agents configuration and ensure the MCP server is accessible."
+                f"Please check the AI Agents configuration and ensure the MCP server is accessible.",
+                public_message=(
+                    f"Failed to load MCP tools for agent '{agent_cfg.name}'. "
+                    "Check the Liz logs and the AI Agents configuration."
+                ),
             ) from eg
 
     if agent_cfg.toolset:

@@ -38,6 +38,8 @@ def test_tasks_are_stored_in_postgres_when_storage_is_enabled():
     assert isinstance(store, DatabaseTaskStore)
     assert engine is not None
     assert engine.url.drivername == "postgresql+psycopg_async"
+    assert engine.dialect.is_async
+    assert engine.dialect.driver == "psycopg"
 
 
 def test_an_unusable_connection_string_is_an_error():

@@ -17,6 +17,22 @@ def test_streams_the_agent_reply_as_an_artifact_and_completes(harness):
     assert _artifact_text(task) == "Hello"
 
 
+def test_another_user_cannot_get_a_task(harness):
+    h = harness(FakeGraph(events=[text_event("secret")]))
+    task_id = _task(h.send("hi"))["id"]
+
+    assert "error" in h.get_task(task_id, token="other")
+    assert "result" in h.get_task(task_id)
+
+
+def test_another_user_cannot_list_a_task(harness):
+    h = harness(FakeGraph(events=[text_event("secret")]))
+    _task(h.send("hi"))
+
+    assert h.list_tasks(token="other")["result"].get("tasks", []) == []
+    assert len(h.list_tasks()["result"]["tasks"]) == 1
+
+
 def test_an_interrupt_leaves_the_task_waiting_for_input(harness):
     h = harness(FakeGraph(events=[interrupt_event("Delete cluster foo?")]))
 

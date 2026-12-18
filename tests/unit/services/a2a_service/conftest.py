@@ -71,7 +71,7 @@ class A2AHarness:
         )
 
         async def resolve_user(cookies):
-            return "u-1" if cookies.get("R_SESS") == "good" else None
+            return {"good": "u-1", "other": "u-2"}.get(cookies.get("R_SESS", ""))
 
         app = Starlette(routes=create_jsonrpc_routes(
             handler, rpc_url=A2A_PATH, context_builder=RancherCallContextBuilder()
@@ -111,6 +111,17 @@ class A2AHarness:
                 for line in response.iter_lines()
                 if line.startswith("data:")
             ]
+
+    def get_task(self, task_id: str, token: str = "good") -> dict:
+        return self._call("GetTask", {"id": task_id}, token)
+
+    def list_tasks(self, token: str = "good") -> dict:
+        return self._call("ListTasks", {}, token)
+
+    def _call(self, method: str, params: dict, token: str) -> dict:
+        body = {"jsonrpc": "2.0", "id": 3, "method": method, "params": params}
+        headers = {**VERSION, "Authorization": f"Bearer {token}"}
+        return self.client.post(A2A_PATH, json=body, headers=headers).json()
 
     def cancel(self, task_id: str) -> dict:
         body = {"jsonrpc": "2.0", "id": 2, "method": "CancelTask", "params": {"id": task_id}}

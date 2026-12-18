@@ -15,6 +15,7 @@ from typing import Any
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.routes import DefaultServerCallContextBuilder
+from a2a.auth.user import User
 from a2a.server.tasks import TaskUpdater
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.types import Message, Part, TaskState
@@ -51,8 +52,26 @@ ARTIFACT_ID = "response"
 BuildAgent = Callable[..., Awaitable[tuple[Any, list[dict]]]]
 
 
+class RancherUser(User):
+    """The Rancher user the auth middleware verified. The SDK scopes stored tasks by its name."""
+
+    def __init__(self, user_id: str | None):
+        self._user_id = user_id
+
+    @property
+    def is_authenticated(self) -> bool:
+        return bool(self._user_id)
+
+    @property
+    def user_name(self) -> str:
+        return self._user_id or ""
+
+
 class RancherCallContextBuilder(DefaultServerCallContextBuilder):
     """Gives the executor the authenticated request: its cookies, app and user."""
+
+    def build_user(self, request: Request) -> User:
+        return RancherUser(request.scope.get("state", {}).get("user_id"))
 
     def build(self, request: Request):
         context = super().build(request)

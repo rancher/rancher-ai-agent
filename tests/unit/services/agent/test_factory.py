@@ -852,6 +852,63 @@ async def test_load_mcp_tools_closes_session_when_listing_fails(mock_update_stat
 
 
 @pytest.mark.asyncio
+@patch('app.services.agent.factory.create_mcp_client')
+@patch('app.services.agent.factory._update_agent_status')
+async def test_reloading_tools_replaces_and_closes_previous_session(mock_update_status, mock_create_client):
+    """Verify reloading an agent's tools (e.g. after OAuth2 refresh) closes its stale session
+    instead of holding both open until the WebSocket disconnects."""
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None)
+    mock_config.name = "TestAgent"
+    other_config = MagicMock(toolset=None)
+    other_config.name = "OtherAgent"
+    old_adapter, new_adapter, other_adapter = _mock_mcp_adapter(), _mock_mcp_adapter(), _mock_mcp_adapter()
+    for adapter in (old_adapter, new_adapter, other_adapter):
+        adapter.list_tools = AsyncMock(return_value=[MagicMock()])
+
+    mock_create_client.return_value = old_adapter
+    await _load_mcp_tools(mock_config, websocket)
+    mock_create_client.return_value = other_adapter
+    await _load_mcp_tools(other_config, websocket)
+    mock_create_client.return_value = new_adapter
+    await _load_mcp_tools(mock_config, websocket)
+
+    old_adapter.__aexit__.assert_awaited_once()
+    new_adapter.__aexit__.assert_not_awaited()
+    other_adapter.__aexit__.assert_not_awaited()
+
+    await close_mcp_sessions(websocket)
+    old_adapter.__aexit__.assert_awaited_once()
+    new_adapter.__aexit__.assert_awaited_once()
+    other_adapter.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory.create_mcp_client')
+@patch('app.services.agent.factory._update_agent_status')
+async def test_failed_reload_keeps_previous_session(mock_update_status, mock_create_client):
+    """Verify a failed reload leaves the agent's current session in place."""
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None, authentication=AuthenticationType.NONE)
+    mock_config.name = "TestAgent"
+    old_adapter, failing_adapter = _mock_mcp_adapter(), _mock_mcp_adapter()
+    old_adapter.list_tools = AsyncMock(return_value=[MagicMock()])
+    failing_adapter.list_tools = AsyncMock(side_effect=Exception("boom"))
+
+    mock_create_client.return_value = old_adapter
+    await _load_mcp_tools(mock_config, websocket)
+    mock_create_client.return_value = failing_adapter
+    with pytest.raises(NoAgentAvailableError):
+        await _load_mcp_tools(mock_config, websocket)
+
+    old_adapter.__aexit__.assert_not_awaited()
+    await close_mcp_sessions(websocket)
+    old_adapter.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_close_mcp_sessions_without_sessions_is_noop():
     """Verify closing a WebSocket that never held an MCP session does nothing."""
     websocket = MagicMock()

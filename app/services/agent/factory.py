@@ -195,7 +195,7 @@ async def _load_mcp_tools(agent_cfg: AgentConfig, websocket: WebSocket) -> list:
     mcp_client = await create_mcp_client(agent_cfg, websocket)
 
     try:
-        tools = await _list_tools_on_held_session(mcp_client, websocket)
+        tools = await _list_tools_on_held_session(mcp_client, websocket, agent_cfg.name)
     except* Exception as eg:
         error_message = " ".join(str(e) for e in eg.exceptions)
 
@@ -223,38 +223,56 @@ async def _load_mcp_tools(agent_cfg: AgentConfig, websocket: WebSocket) -> list:
 
 
 
-def _mcp_exit_stack(websocket: WebSocket) -> AsyncExitStack:
-    """Return the WebSocket's exit stack for MCP sessions, creating it on first use."""
-    stack = getattr(websocket.state, "mcp_exit_stack", None)
-    if stack is None:
-        stack = AsyncExitStack()
-        websocket.state.mcp_exit_stack = stack
-    return stack
+def _mcp_sessions(websocket: WebSocket) -> dict[str, AsyncExitStack]:
+    """Return the WebSocket's held MCP sessions, keyed by agent name, creating the map on first use."""
+    sessions = getattr(websocket.state, "mcp_sessions", None)
+    if sessions is None:
+        sessions = {}
+        websocket.state.mcp_sessions = sessions
+    return sessions
+
+
+async def _close_mcp_session(agent_name: str, session: AsyncExitStack) -> None:
+    """Close one held MCP session, logging instead of raising so other cleanup still runs."""
+    try:
+        await session.aclose()
+    except Exception as e:
+        logging.warning(f"Failed to close MCP session for agent '{agent_name}': {e}")
 
 
 async def close_mcp_sessions(websocket: WebSocket) -> None:
     """Close every MCP session held open for this WebSocket."""
-    stack = getattr(websocket.state, "mcp_exit_stack", None)
-    if stack is not None:
-        await stack.aclose()
+    sessions = getattr(websocket.state, "mcp_sessions", None)
+    while sessions:
+        agent_name, session = sessions.popitem()
+        await _close_mcp_session(agent_name, session)
 
 
-async def _list_tools_on_held_session(mcp_client: MCPAdapter, websocket: WebSocket) -> list:
+async def _list_tools_on_held_session(mcp_client: MCPAdapter, websocket: WebSocket, agent_name: str) -> list:
     """
     Open the MCP adapter until the WebSocket closes, and load the tools on it.
 
     This is the usage MCPAdapter documents (``async with adapter: ...``). Tool calls then
     reuse the session that listed the tools, which is where the MCP SDK keeps the map it
     uses to send x-mcp-header arguments as Mcp-Param-* headers.
+
+    One session is held per agent. When the tools are reloaded (e.g. after an OAuth2 login),
+    the new session replaces the agent's previous one, which is closed so stale sessions
+    don't pile up until the WebSocket disconnects.
     """
     # The local stack closes the adapter if list_tools() raises. On success, pop_all() moves
-    # the pending close into a new stack, leaving this one empty, and push_async_exit() registers
-    # that close on the WebSocket's stack (without re-entering), so the adapter stays open until
-    # close_mcp_sessions() runs on disconnect.
+    # the pending close into a new stack, leaving this one empty, so the adapter stays open
+    # until it is replaced or close_mcp_sessions() runs on disconnect.
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(mcp_client)
         tools = await mcp_client.list_tools()
-        _mcp_exit_stack(websocket).push_async_exit(stack.pop_all())
+        session = stack.pop_all()
+
+    sessions = _mcp_sessions(websocket)
+    previous = sessions.pop(agent_name, None)
+    sessions[agent_name] = session
+    if previous is not None:
+        await _close_mcp_session(agent_name, previous)
     return tools
 
 

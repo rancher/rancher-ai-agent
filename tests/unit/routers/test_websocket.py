@@ -117,8 +117,9 @@ async def test_websocket_endpoint_closes_mcp_sessions_on_disconnect(mock_depende
     """MCP sessions held open for the chat are closed once the WebSocket ends."""
     mock_ws = MockWebSocket(messages=["test message"])
     closed = AsyncMock()
-    mock_ws.state.mcp_exit_stack = AsyncExitStack()
-    mock_ws.state.mcp_exit_stack.push_async_callback(closed)
+    session = AsyncExitStack()
+    session.push_async_callback(closed)
+    mock_ws.state.mcp_sessions = {"agent": session}
 
     await websocket_endpoint(mock_ws, None, MagicMock())
 
@@ -130,8 +131,9 @@ async def test_websocket_endpoint_closes_mcp_sessions_when_build_fails(mock_depe
     """MCP sessions opened before agent creation failed are still closed."""
     mock_ws = MockWebSocket(messages=[])
     closed = AsyncMock()
-    mock_ws.state.mcp_exit_stack = AsyncExitStack()
-    mock_ws.state.mcp_exit_stack.push_async_callback(closed)
+    session = AsyncExitStack()
+    session.push_async_callback(closed)
+    mock_ws.state.mcp_sessions = {"agent": session}
     mock_dependencies["build_agent"].side_effect = NoAgentAvailableError("no agents")
 
     await websocket_endpoint(mock_ws, None, MagicMock())

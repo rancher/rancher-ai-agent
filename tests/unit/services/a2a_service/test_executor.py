@@ -1,11 +1,21 @@
+import asyncio
 from typing import cast
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from app.services.agent.loader import AgentConfig
 from app.services.llm import LLMNotConfiguredError
-from tests.unit.services.a2a_service.conftest import FakeGraph, custom_event, interrupt_event, text_event
+from app.services.a2a.card import A2A_PATH
+from tests.unit.services.a2a_service.conftest import (
+    VERSION,
+    A2AHarness,
+    FakeGraph,
+    custom_event,
+    interrupt_event,
+    text_event,
+)
 
 
 def test_streams_the_agent_reply_as_an_artifact_and_completes(harness):
@@ -176,6 +186,25 @@ def test_a_new_task_does_not_answer_the_interrupt_of_a_cancelled_one(harness):
     assert close.await_args.args[1]["configurable"]["thread_id"] == "ctx-1"
     assert close.await_args.kwargs == {"force": True}
     assert _state(task) == "TASK_STATE_COMPLETED"
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_stops_the_running_graph_and_closes_its_run():
+    """Through the SDK's CancelTask, not just the executor: the SDK must cancel execute()."""
+    graph = _BlockingGraph()
+    h = A2AHarness(graph)
+
+    async with _async_client(h) as client:
+        task_id = await _start_task_without_waiting(client)
+        await asyncio.wait_for(graph.started.wait(), timeout=5)
+
+        with patch("app.services.a2a.executor.close_stopped_run", AsyncMock()) as close, \
+             patch("app.services.a2a.executor.record_stopped_in_history", AsyncMock()):
+            cancelled = await _rpc(client, "CancelTask", {"id": task_id})
+            await asyncio.wait_for(graph.cancelled.wait(), timeout=5)
+
+    assert cancelled["result"]["status"]["state"] == "TASK_STATE_CANCELED"
+    close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -560,3 +589,37 @@ def _queued_context(state: str):
         context_id="ctx-1",
         task=task,
     )
+
+
+class _BlockingGraph(FakeGraph):
+    """A graph that runs until it is cancelled."""
+
+    def __init__(self):
+        super().__init__()
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def astream_events(self, input_data, config=None, **kwargs):
+        self.started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+        yield {}
+
+
+def _async_client(harness: A2AHarness) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=harness.client.app), base_url="http://testserver")
+
+
+async def _rpc(client: httpx.AsyncClient, method: str, params: dict) -> dict:
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    return (await client.post(A2A_PATH, json=body, headers=VERSION)).json()
+
+
+async def _start_task_without_waiting(client: httpx.AsyncClient) -> str:
+    """Send a message and return its task id while the agent is still running."""
+    message = {"messageId": "m-1", "role": "ROLE_USER", "parts": [{"text": "hi"}]}
+    response = await _rpc(client, "SendMessage", {"message": message, "configuration": {"returnImmediately": True}})
+    return response["result"]["task"]["id"]

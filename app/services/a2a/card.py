@@ -81,7 +81,7 @@ def _security(rancher_url: str | None):
         SECURITY_SCHEME: SecurityScheme(
             http_auth_security_scheme=HTTPAuthSecurityScheme(
                 scheme="Bearer",
-                description="A Rancher API token (the value of R_SESS).",
+                description="A Rancher API token.",
             )
         )
     }

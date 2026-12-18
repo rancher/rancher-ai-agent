@@ -1,21 +1,18 @@
 """Authentication for the A2A endpoint.
 
-A2A clients send ``Authorization: Bearer <Rancher token>``, while the rest of the
-agent reads the token from the ``R_SESS`` cookie. The middleware verifies the
-caller with Rancher and presents the bearer token as that cookie, so everything
-downstream (RBAC, MCP clients) works unchanged.
+A2A clients send ``Authorization: Bearer <Rancher token>``. The middleware verifies
+the token with Rancher and keeps it, with the user id, in the request state for
+the rest of the agent (RBAC, MCP clients).
 """
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 
 from starlette.datastructures import Headers
-from starlette.requests import HTTPConnection
 from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-ResolveUser = Callable[[Mapping[str, str]], Awaitable[str | None]]
+ResolveUser = Callable[[str], Awaitable[str | None]]
 
-_COOKIE = "R_SESS"
 _BEARER = "bearer "
 
 
@@ -24,14 +21,6 @@ def _bearer_token(headers: Headers) -> str | None:
     if value.lower().startswith(_BEARER):
         return value[len(_BEARER):].strip() or None
     return None
-
-
-def _with_cookies(scope: Scope, cookies: Mapping[str, str]) -> Scope:
-    """Return a copy of ``scope`` whose Cookie header is ``cookies``."""
-    cookie_header = "; ".join(f"{k}={v}" for k, v in cookies.items()).encode("latin-1")
-    headers = [(k, v) for k, v in scope["headers"] if k != b"cookie"]
-    headers.append((b"cookie", cookie_header))
-    return {**scope, "headers": headers}
 
 
 class A2AAuthMiddleware:
@@ -50,12 +39,8 @@ class A2AAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
-        cookies = dict(HTTPConnection(scope).cookies)
-        if token := _bearer_token(Headers(scope=scope)):
-            cookies[_COOKIE] = token
-            scope = _with_cookies(scope, cookies)
-
-        user_id = await self.resolve_user(cookies) if cookies.get(_COOKIE) else None
+        token = _bearer_token(Headers(scope=scope))
+        user_id = await self.resolve_user(token) if token else None
         if not user_id:
             response = Response(
                 "Unauthorized", status_code=401, headers={"WWW-Authenticate": "Bearer"}
@@ -63,5 +48,7 @@ class A2AAuthMiddleware:
             await response(scope, receive, send)
             return
 
-        scope.setdefault("state", {})["user_id"] = user_id
+        state = scope.setdefault("state", {})
+        state["user_id"] = user_id
+        state["rancher_token"] = token
         await self.app(scope, receive, send)

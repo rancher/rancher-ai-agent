@@ -36,7 +36,7 @@ def test_rpc_endpoint_requires_credentials(enabled):
 
 def test_extended_card_lists_the_agents_the_user_can_reach(enabled):
     body = {"jsonrpc": "2.0", "id": 1, "method": "GetExtendedAgentCard", "params": {}}
-    with patch("app.routers.a2a.get_user_id_from_token", _resolve), \
+    with patch("app.routers.a2a.get_user_id_from_session_token", _resolve), \
          patch("app.routers.a2a.load_agents_for_user",
                AsyncMock(return_value=[_agent("rancher"), _agent("fleet")])):
         response = _client().post(RPC_PATH, json=body, headers=HEADERS)
@@ -93,7 +93,7 @@ def test_public_card_offers_oauth_through_rancher(enabled):
 
 def test_extended_card_offers_oauth_too(enabled):
     body = {"jsonrpc": "2.0", "id": 1, "method": "GetExtendedAgentCard", "params": {}}
-    with patch("app.routers.a2a.get_user_id_from_token", _resolve), \
+    with patch("app.routers.a2a.get_user_id_from_session_token", _resolve), \
          patch("app.routers.a2a.load_agents_for_user", AsyncMock(return_value=[_agent("rancher")])):
         response = _client().post(RPC_PATH, json=body, headers=HEADERS)
 
@@ -157,5 +157,5 @@ def _client() -> TestClient:
     return TestClient(app)
 
 
-async def _resolve(cookies):
-    return "u-1" if cookies.get("R_SESS") == "good" else None
+async def _resolve(token):
+    return "u-1" if token == "good" else None

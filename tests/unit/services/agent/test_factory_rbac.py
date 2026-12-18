@@ -124,7 +124,7 @@ async def test_build_agent_only_builds_accessible_agents(
 
 
 @pytest.mark.asyncio
-async def testload_agents_for_user_accepts_http_request():
+async def test_load_agents_for_user_accepts_http_request():
     request = _http_request("R_SESS=http-token")
     accessible = AsyncMock(return_value=[_agent("rancher")])
     with patch("app.services.agent.factory.rbac_enabled", return_value=True), \
@@ -135,6 +135,19 @@ async def testload_agents_for_user_accepts_http_request():
 
     accessible.assert_awaited_once_with("http-token")
     assert [a.name for a in result] == ["rancher"]
+
+
+@pytest.mark.asyncio
+async def test_load_agents_for_user_uses_the_token_from_the_request_state_not_a_cookie():
+    request = _http_request("R_SESS=cookie-token", state={"rancher_token": "bearer-token"})
+    accessible = AsyncMock(return_value=[_agent("rancher")])
+    with patch("app.services.agent.factory.rbac_enabled", return_value=True), \
+         patch("app.services.agent.factory.accessible_agent_configs", accessible), \
+         patch.dict("os.environ", {}, clear=False) as env:
+        env.pop("RANCHER_API_TOKEN", None)
+        await load_agents_for_user(request)
+
+    accessible.assert_awaited_once_with("bearer-token")
 
 
 @pytest.mark.asyncio
@@ -152,7 +165,7 @@ async def test_build_agent_accepts_http_request(mock_load_tools, mock_create_chi
     assert agents_metadata == [{"name": "rancher", "status": "active"}]
 
 
-def _http_request(cookie: str = "R_SESS=token"):
+def _http_request(cookie: str = "R_SESS=token", state: dict | None = None):
     from fastapi import FastAPI
     from starlette.requests import Request
 
@@ -163,5 +176,6 @@ def _http_request(cookie: str = "R_SESS=token"):
         "type": "http",
         "app": app,
         "headers": [(b"cookie", cookie.encode())],
+        "state": state or {},
     }
     return Request(scope)

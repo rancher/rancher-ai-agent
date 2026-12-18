@@ -70,8 +70,8 @@ class A2AHarness:
             agent_executor=executor, task_store=InMemoryTaskStore(), agent_card=card
         )
 
-        async def resolve_user(cookies):
-            return {"good": "u-1", "other": "u-2"}.get(cookies.get("R_SESS", ""))
+        async def resolve_user(token):
+            return {"good": "u-1", "other": "u-2"}.get(token)
 
         app = Starlette(routes=create_jsonrpc_routes(
             handler, rpc_url=A2A_PATH, context_builder=RancherCallContextBuilder()

@@ -19,7 +19,7 @@ from ..services.a2a.card import A2A_PATH, build_agent_card, build_public_card
 from ..services.a2a.executor import LizExecutor, RancherCallContextBuilder
 from ..services.a2a.store import create_task_store
 from ..services.agent.factory import load_agents_for_user
-from ..services.auth import get_user_id_from_token, load_rancher_url
+from ..services.auth import get_user_id_from_session_token, load_rancher_url
 
 
 def a2a_enabled() -> bool:
@@ -67,4 +67,4 @@ def mount_a2a(app: FastAPI) -> None:
             handler, rpc_url=A2A_PATH, context_builder=RancherCallContextBuilder()
         ),
     )
-    app.add_middleware(A2AAuthMiddleware, path_prefix=A2A_PATH, resolve_user=get_user_id_from_token)
+    app.add_middleware(A2AAuthMiddleware, path_prefix=A2A_PATH, resolve_user=get_user_id_from_session_token)

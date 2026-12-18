@@ -15,6 +15,7 @@ from app.services.auth import (
     _get_tls_verify,
     get_user_id,
     get_user_id_from_token,
+    get_user_id_from_session_token,
 )
 
 SAMPLE_CA_PEM = """\
@@ -293,6 +294,17 @@ class TestGetUserId:
         assert result == "user-123"
 
     @pytest.mark.asyncio
+    async def test_sends_the_token_as_a_bearer_token(self):
+        response = _make_response(200, {"data": [{"id": "user-123"}]})
+        mock_ctx, mock_http_client = self._patch_client(response)
+        with patch("app.services.auth.httpx.AsyncClient", return_value=mock_ctx), \
+             patch("app.services.auth._get_tls_verify", return_value=True):
+            await get_user_id("https://rancher.example.com", "token-abc")
+        headers = mock_http_client.get.call_args.kwargs["headers"]
+        assert headers["Authorization"] == "Bearer token-abc"
+        assert "Cookie" not in headers
+
+    @pytest.mark.asyncio
     async def test_returns_none_on_api_error_response(self):
         response = _make_response(200, {"type": "error", "message": "unauthorized"})
         mock_ctx, _ = self._patch_client(response)
@@ -448,3 +460,14 @@ class TestGetUserIdFromToken:
             await get_user_id_from_token({"R_SESS": "token"})
         mock_load.assert_not_called()
         mock_get.assert_called_once_with("https://rancher.example.com", "token")
+
+
+@pytest.mark.asyncio
+async def test_a_session_token_is_checked_as_given_even_when_an_api_token_is_set(monkeypatch):
+    monkeypatch.setenv("RANCHER_API_TOKEN", "service-token")
+    monkeypatch.setenv("RANCHER_URL", "https://rancher.example.com")
+
+    with patch("app.services.auth.get_user_id", AsyncMock(return_value="u-1")) as mock_get:
+        assert await get_user_id_from_session_token("caller-token") == "u-1"
+
+    mock_get.assert_awaited_once_with("https://rancher.example.com", "caller-token")

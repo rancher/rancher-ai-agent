@@ -20,6 +20,7 @@ from .loader import (
 from .planner import create_planner_agent
 from ..rbac import accessible_agent_configs, rbac_enabled, RBACError
 from ..oauth2 import get_oauth_cookie_names
+from ..auth import session_token
 from .supervisor import create_supervisor_agent, ChildAgent, SupervisorGraph
 from .child import create_child_agent
 from .tool_meta import get_tool_meta
@@ -269,8 +270,7 @@ async def create_mcp_client(agent_config: AgentConfig, connection: HTTPConnectio
 
     if agent_config.authentication == AuthenticationType.RANCHER:
         if connection:
-            cookies = connection.cookies
-            token = os.environ.get("RANCHER_API_TOKEN", cookies.get("R_SESS", ""))
+            token = os.environ.get("RANCHER_API_TOKEN", session_token(connection))
         else:
             token = os.environ.get("RANCHER_API_TOKEN", "")
         
@@ -390,7 +390,7 @@ async def load_agents_for_user(connection: HTTPConnection) -> list[AgentConfig]:
     if not rbac_enabled():
         return load_agent_configs()
 
-    token = os.environ.get("RANCHER_API_TOKEN", connection.cookies.get("R_SESS", ""))
+    token = os.environ.get("RANCHER_API_TOKEN", session_token(connection))
     if not token:
         raise NoAgentAvailableError(
             "Unable to determine your identity from the Rancher session. "

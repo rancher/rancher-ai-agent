@@ -112,7 +112,7 @@ async def get_user_id(host: str, token: str) -> str | None:
     """
     url = f"{host}/v3/users?me=true"
     headers = {
-        "Cookie": f"R_SESS={token}",
+        "Authorization": f"Bearer {token}",
         "Accept": "application/json",
     }
     for attempt in range(2):
@@ -143,6 +143,15 @@ async def get_user_id(host: str, token: str) -> str | None:
 
     return None
 
+def session_token(connection) -> str:
+    """
+    The caller's Rancher token: the one the A2A authentication verified (kept in the
+    request state), else the R_SESS cookie the Rancher UI sends.
+    """
+    token = connection.scope.get("state", {}).get("rancher_token")
+    return token if isinstance(token, str) else connection.cookies.get("R_SESS", "")
+
+
 async def get_user_id_from_token(cookies) -> str | None:
     """
     Retrieves the user ID from the Rancher API using the session token extracted
@@ -153,7 +162,11 @@ async def get_user_id_from_token(cookies) -> str | None:
     if not token:
         logging.warning("R_SESS token not found")
         return None
-    
+    return await get_user_id_from_session_token(token)
+
+
+async def get_user_id_from_session_token(token: str) -> str | None:
+    """Retrieves the user ID from the Rancher API for exactly this token."""
     rancher_url = os.environ.get("RANCHER_URL", "").strip()
     if not rancher_url:
         rancher_url = load_rancher_url()

@@ -64,7 +64,7 @@ async def accessible_agent_configs(token: str) -> list[AgentConfig]:
         raise RBACError("Rancher URL is not configured and could not be resolved")
 
     url = f"{base}/v1/{AGENT_STEVE_TYPE}"
-    headers = {"Cookie": f"R_SESS={token}", "Accept": "application/json"}
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
     try:
         async with httpx.AsyncClient(timeout=5.0, verify=_get_tls_verify()) as http_client:

@@ -159,6 +159,22 @@ async def test_websocket_endpoint_no_agent_available(mock_dependencies):
 
 
 @pytest.mark.asyncio
+async def test_websocket_endpoint_hides_the_detail_of_an_agent_failure(mock_dependencies, caplog):
+    from app.services.agent.factory import NoAgentAvailableError
+    mock_dependencies["build_agent"].side_effect = NoAgentAvailableError(
+        "Failed: GET http://10.0.0.5/mcp?token=s3cret", public_message="Failed to load tools."
+    )
+    mock_ws = MockWebSocket(messages=[])
+
+    await websocket_endpoint(mock_ws, None, MagicMock())
+
+    error_msg = mock_ws._send_queue[0]
+    assert "Failed to load tools." in error_msg
+    assert "s3cret" not in error_msg
+    assert "s3cret" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_websocket_endpoint_with_thread_id(mock_dependencies):
     mock_ws = MockWebSocket(messages=["hello"])
     mock_llm = MagicMock()

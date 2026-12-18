@@ -101,7 +101,7 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str = None, llm: B
         agent, agents_metadata =  await build_agent(llm=llm, connection=websocket) 
     except NoAgentAvailableError as e:
         logging.error(f"Error creating agent: {e}")
-        await websocket.send_text(f'<chat-error>{json.dumps({"message": str(e)})}</chat-error>')
+        await websocket.send_text(f'<chat-error>{json.dumps({"message": e.public_message})}</chat-error>')
         await websocket.close()
         return
 

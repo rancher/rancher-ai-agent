@@ -19,7 +19,7 @@ dependencies = [
     "mcp==2.3.0",
     "httpx2==2.18.1",
     "numpy==2.5.5",
-    "fastmcp==4.2.9",
+    "fastmcp==4.2.10",
     "kubernetes==37.0.3",
     "langchain-aws==1.10.3",
     "psycopg[binary,pool]==3.3.10",

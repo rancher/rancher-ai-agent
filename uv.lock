@@ -1636,7 +1636,7 @@ mcp = [
 
 [[package]]
 name = "langchain-aws"
-version = "1.10.3"
+version = "1.10.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "boto3" },
@@ -1644,9 +1644,9 @@ dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/91/68/a2d2f3ffd66db1387552364a95bad237cefb1d8be8b6788702508e0a3a21/langchain_aws-1.10.3.tar.gz", hash = "sha256:6cd070a0be60c35b9c470a6d5cb4d4d2e116b27318f253f002b25935c71b79dd", size = 826945, upload-time = "2026-12-11T02:51:51.637Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2d/2a/7049f360e1efdb89bc18a2353f5c2e906ebe1c94b7cdff922bdfe714de9b/langchain_aws-1.10.4.tar.gz", hash = "sha256:884a89adc9bf63cee101ea21b97e27255a1ee378c9ddc82278426f7a04e08a40", size = 830367, upload-time = "2026-12-16T21:07:46.568Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/af/a1/cf1ccfa84c2d3bc280f0f0e2f3ae128cc320a30cef911b9ca3709354c973/langchain_aws-1.10.3-py3-none-any.whl", hash = "sha256:0950d150319d4db06678158f2d56534043998bce668ad3f2cd76399490896fe4", size = 279440, upload-time = "2026-12-11T02:51:50.354Z" },
+    { url = "https://files.pythonhosted.org/packages/2d/d4/0e7aa26b2cc083dd1313a03518e91afd148652b0df46a1afb77a317e1010/langchain_aws-1.10.4-py3-none-any.whl", hash = "sha256:5ca9dd69367e5e1156521dfc530a4d2758f42e32b0318612f586adb668f690e7", size = 280386, upload-time = "2026-12-16T21:07:45.348Z" },
 ]
 
 [[package]]
@@ -3284,7 +3284,7 @@ requires-dist = [
     { name = "kopf", specifier = "==1.45.2" },
     { name = "kubernetes", specifier = "==37.0.3" },
     { name = "langchain", extras = ["mcp"], specifier = "==1.5.3" },
-    { name = "langchain-aws", specifier = "==1.10.3" },
+    { name = "langchain-aws", specifier = "==1.10.4" },
     { name = "langchain-community", specifier = "==0.4.2" },
     { name = "langchain-google-genai", specifier = "==4.5.4" },
     { name = "langchain-ollama", specifier = "==1.2.0" },

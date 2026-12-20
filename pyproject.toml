@@ -24,7 +24,7 @@ dependencies = [
     "langchain-aws==1.10.4",
     "psycopg[binary,pool]==3.3.10",
     "kopf==1.45.2",
-    "authlib==1.9.11",
+    "authlib==1.9.12",
 ]
 
 [dependency-groups]

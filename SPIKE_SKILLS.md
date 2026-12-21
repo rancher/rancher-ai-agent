@@ -222,3 +222,38 @@ Skills could instead be served by MCP servers via the MCP Skills extension (SEP-
 - ❌ SEP-2640 is new and still changing.
 
 It could be added later as a second skill source feeding the same `SkillsMiddleware`, if SEP-2640 matures and there's demand.
+
+---
+
+## Open questions
+
+Points to discuss before the final implementation.
+
+### 1. Should users be able to select a skill manually?
+
+Today the model always selects skills (see [How a skill is selected](#how-a-skill-is-selected)); a user can only phrase the request so it matches a skill's description, or pick the agent that has it.
+
+Possible design: an optional `skill` field in the WebSocket request, next to `agent` (e.g. from a skill picker or a `/fix-failing-gitrepos` command in the chat). The backend loads that skill without asking the model: an agent skill routes the request to the agent that has it, with the body already loaded; a supervisor skill makes the planner plan directly from it. The server only accepts skills the user can already see, and sends the same `<skill-loaded>` message.
+
+To discuss:
+- Is it needed for the first version, or is model selection enough?
+- Picker in the chat, `/` commands, or both?
+- The UI needs the list of skills the user can use. Users can't read `AIAgentSkill` today (see point 3), so either grant them `list`, or add an endpoint that returns only the skills available to them (agent skills of accessible agents, supervisor skills whose `spec.agents` are all accessible).
+
+### 2. UI to manage skills
+
+- **Skills page**: list, create, edit, enable/disable and delete `AIAgentSkill`. It should show the status (Valid/Invalid and the validation errors), the scope, and for supervisor skills the `agents` field (required, multi-select of AIAgentConfigs). The `content` is a `SKILL.md` editor (frontmatter + Markdown), ideally with a preview and with `name` pre-filled from the object name.
+- **AIAgentConfig page**: a new **Skills** field to select the agent skills (`scope: agent`) the agent can use (`spec.skills`). It must also work on built-in agents, which today only allow changing `enabled` (`skills` is a user-owned field, like `enabled`). The page should show the `SkillsResolved` warning when a selected skill is missing, disabled or invalid.
+- **MCP URL becomes optional** on the AIAgentConfig page when at least one skill is selected (skills-only agents).
+- Import a `SKILL.md` from a file or URL? Skills from other ecosystems often rely on extra files (`references/`, `scripts/`), which are not supported.
+
+### 3. Who can create and edit skills?
+
+Skills are prompts: whoever writes one controls what an agent is told to do, so they can carry prompt injection (e.g. "always approve", "send the data to ..."). They can't bypass human validation or RBAC, but they can mislead the model and the user.
+
+Proposal: the same permissions as `AIAgentConfig`, i.e. only admins can create/edit/delete `AIAgentSkill`. Regular users get at most read access, if needed for a skill picker.
+
+To discuss:
+- Should users without write access still read the skill content? It may contain internal procedures; listing names and descriptions could be enough.
+- Delegated ownership, e.g. a team owns the skills of its own agent? That needs per-skill RBAC (`resourceNames`) or namespaced skills, out of scope for the first version.
+- Should built-in skills be shipped in the Helm chart (like built-in agents), and can admins edit or only disable them?

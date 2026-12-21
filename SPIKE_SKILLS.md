@@ -257,3 +257,7 @@ To discuss:
 - Should users without write access still read the skill content? It may contain internal procedures; listing names and descriptions could be enough.
 - Delegated ownership, e.g. a team owns the skills of its own agent? That needs per-skill RBAC (`resourceNames`) or namespaced skills, out of scope for the first version.
 - Should built-in skills be shipped in the Helm chart (like built-in agents), and can admins edit or only disable them?
+
+### 4. Other frontmatter fields from the specification
+
+Today only `name` and `description` are read; other frontmatter fields are accepted but ignored. Research the optional fields in the [Agent Skills specification](https://agentskills.io/specification) (e.g. `compatibility`, `license`, `metadata`, `allowed-tools`) and decide which ones to support.

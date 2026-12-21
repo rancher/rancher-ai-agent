@@ -31,8 +31,8 @@ class Skill(BaseModel):
     description: str
     body: str
     scope: SkillScope = "agent"
-    # Agents a supervisor skill refers to (frontmatter ``metadata.agents``). The skill
-    # is only offered when all of them are available to the user.
+    # Agents a supervisor skill orchestrates (``spec.agents``). The skill is only
+    # offered when all of them are available to the user.
     agents: list[str] = []
 
 
@@ -65,7 +65,12 @@ def parse_skill_md(content: str) -> tuple[dict, str]:
     return frontmatter, body
 
 
-def validate_skill(crd_name: str, content: str, scope: str = "agent") -> tuple[Skill | None, list[str]]:
+def validate_skill(
+    crd_name: str,
+    content: str,
+    scope: str = "agent",
+    agents: list[str] | None = None,
+) -> tuple[Skill | None, list[str]]:
     """Parse and validate a skill.
 
     Returns:
@@ -99,15 +104,16 @@ def validate_skill(crd_name: str, content: str, scope: str = "agent") -> tuple[S
     if not body:
         errors.append("SKILL.md body is empty")
 
+    agents = [a.strip() for a in agents or [] if isinstance(a, str) and a.strip()]
     if scope not in ("agent", "supervisor"):
         errors.append(f"scope must be 'agent' or 'supervisor', got '{scope}'")
+    elif scope == "supervisor" and not agents:
+        errors.append("agents must list the agents a supervisor skill uses")
+    elif scope == "agent" and agents:
+        errors.append("agents only applies to supervisor skills")
 
     if errors:
         return None, errors
-
-    metadata = frontmatter.get("metadata") or {}
-    agents_value = metadata.get("agents", "") if isinstance(metadata, dict) else ""
-    agents = [a.strip() for a in str(agents_value).split(",") if a.strip()]
 
     return Skill(
         name=name,
@@ -125,7 +131,9 @@ def crd_to_skill(item: dict) -> Skill | None:
     if not spec.get("enabled", True):
         return None
 
-    skill, errors = validate_skill(name, spec.get("content", ""), spec.get("scope", "agent"))
+    skill, errors = validate_skill(
+        name, spec.get("content", ""), spec.get("scope", "agent"), spec.get("agents")
+    )
     if errors:
         logging.warning(f"Ignoring invalid AIAgentSkill '{name}': {'; '.join(errors)}")
     return skill
@@ -182,7 +190,7 @@ def supervisor_skills(skills_by_name: dict[str, Skill], agent_names: set[str]) -
     """Return supervisor-scoped skills whose referenced agents are all available."""
     return [
         s for s in skills_by_name.values()
-        if s.scope == "supervisor" and set(s.agents) <= agent_names
+        if s.scope == "supervisor" and s.agents and set(s.agents) <= agent_names
     ]
 
 

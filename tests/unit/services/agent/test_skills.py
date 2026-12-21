@@ -73,13 +73,28 @@ def test_validate_skill_returns_skill():
 
 
 def test_validate_skill_reads_supervisor_scope_and_agents():
-    content = "---\nname: upgrade\ndescription: d\nmetadata:\n  agents: rancher, fleet\n---\nsteps"
+    content = "---\nname: upgrade\ndescription: d\n---\nsteps"
 
-    skill, errors = validate_skill("upgrade", content, "supervisor")
+    skill, errors = validate_skill("upgrade", content, "supervisor", ["rancher", " fleet "])
 
     assert errors == []
     assert skill.scope == "supervisor"
     assert skill.agents == ["rancher", "fleet"]
+
+
+@pytest.mark.parametrize("agents", [None, [], [" "]])
+def test_validate_skill_requires_agents_for_supervisor_skills(agents):
+    skill, errors = validate_skill("request-new-cluster", SKILL_MD, "supervisor", agents)
+
+    assert skill is None
+    assert any("agents must list" in e for e in errors), errors
+
+
+def test_validate_skill_rejects_agents_on_agent_skills():
+    skill, errors = validate_skill("request-new-cluster", SKILL_MD, "agent", ["rancher"])
+
+    assert skill is None
+    assert any("only applies to supervisor skills" in e for e in errors), errors
 
 
 @pytest.mark.parametrize("crd_name, content, error", [
@@ -111,6 +126,16 @@ def test_validate_skill_rejects_unknown_scope():
 
 def test_crd_to_skill_skips_disabled():
     assert crd_to_skill(_item(enabled=False)) is None
+
+
+def test_crd_to_skill_reads_supervisor_agents():
+    item = _item()
+    item["spec"].update(scope="supervisor", agents=["security", "appco"])
+
+    skill = crd_to_skill(item)
+
+    assert skill.scope == "supervisor"
+    assert skill.agents == ["security", "appco"]
 
 
 def test_crd_to_skill_skips_invalid_with_warning(caplog):
@@ -163,6 +188,7 @@ def test_resolve_agent_skills_keeps_order_and_warns_on_missing_or_supervisor(cap
 
 def test_supervisor_skills_filters_by_available_agents():
     skills = {
+        # Not possible through validation, but never shown: it names no agents.
         "any": _skill("any", scope="supervisor"),
         "ok": _skill("ok", scope="supervisor", agents=["rancher"]),
         "needs-fleet": _skill("needs-fleet", scope="supervisor", agents=["rancher", "fleet"]),
@@ -171,7 +197,7 @@ def test_supervisor_skills_filters_by_available_agents():
 
     result = supervisor_skills(skills, {"rancher", "provisioning"})
 
-    assert [s.name for s in result] == ["any", "ok"]
+    assert [s.name for s in result] == ["ok"]
 
 
 def test_warn_unknown_tools_only_checks_camel_case_identifiers(caplog):

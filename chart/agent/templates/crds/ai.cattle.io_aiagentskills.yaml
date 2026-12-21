@@ -54,6 +54,14 @@ spec:
           spec:
             description: AIAgentSkillSpec defines the desired state of AIAgentSkill
             properties:
+              agents:
+                description: |-
+                  Agents lists the AIAgentConfig names a supervisor skill uses. Required when
+                  scope is "supervisor", not allowed otherwise. The skill is only offered to
+                  users who can access all of these agents.
+                items:
+                  type: string
+                type: array
               content:
                 description: |-
                   Content is the full SKILL.md, including the YAML frontmatter
@@ -75,6 +83,12 @@ spec:
             required:
             - content
             type: object
+            x-kubernetes-validations:
+            - message: agents is required for supervisor skills and not allowed for
+                agent skills
+              rule: 'has(self.scope) && self.scope == ''supervisor'' ? has(self.agents)
+                && size(self.agents) > 0 : !has(self.agents) || size(self.agents)
+                == 0'
           status:
             description: AIAgentSkillStatus defines the observed state of AIAgentSkill
             properties:

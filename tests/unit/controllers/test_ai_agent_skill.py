@@ -8,9 +8,12 @@ from app.controllers.ai_agent_skill import skill_fn
 VALID = "---\nname: request-new-cluster\ndescription: How to request a cluster.\n---\n1. Open a PLAT ticket."
 
 
-async def _run(content, name="request-new-cluster", scope="agent"):
+async def _run(content, name="request-new-cluster", scope="agent", agents=None):
     patch = MagicMock(status={})
-    await skill_fn(spec={"content": content, "scope": scope}, name=name, namespace="ns", logger=MagicMock(), patch=patch)
+    spec = {"content": content, "scope": scope}
+    if agents is not None:
+        spec["agents"] = agents
+    await skill_fn(spec=spec, name=name, namespace="ns", logger=MagicMock(), patch=patch)
     return patch.status
 
 
@@ -40,3 +43,18 @@ async def test_unparsable_skill_has_empty_description():
 
     assert status["phase"] == "Invalid"
     assert status["description"] == ""
+
+
+@pytest.mark.asyncio
+async def test_supervisor_skill_without_agents_is_invalid():
+    status = await _run(VALID, scope="supervisor")
+
+    assert status["phase"] == "Invalid"
+    assert "agents must list" in status["conditions"][0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_supervisor_skill_with_agents_is_valid():
+    status = await _run(VALID, scope="supervisor", agents=["security", "appco"])
+
+    assert status["phase"] == "Valid"

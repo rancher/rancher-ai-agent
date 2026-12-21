@@ -25,7 +25,8 @@ spec:
 
 A skill is a single `SKILL.md` (frontmatter + Markdown). The frontmatter `name` must match
 the object name. Agents list the skills they can use in `spec.skills`; skills with
-`scope: supervisor` are used by the supervisor/planner instead.
+`scope: supervisor` are used by the supervisor/planner instead, and must list the agents
+they use in `spec.agents` (the skill is hidden from users who can't access all of them).
 
 ```yaml
 apiVersion: ai.cattle.io/v1alpha1
@@ -57,4 +58,34 @@ spec:
   # No mcpURL: a skills-only agent.
   skills:
     - request-new-cluster
+```
+
+## Example supervisor AIAgentSkill
+
+An orchestration procedure that spans several agents. The supervisor and planner only see
+its name and description, and load the instructions when a request matches.
+
+```yaml
+apiVersion: ai.cattle.io/v1alpha1
+kind: AIAgentSkill
+metadata:
+  name: fix-cves
+  namespace: cattle-ai-agent-system
+spec:
+  enabled: true
+  scope: supervisor
+  agents:
+    - security
+    - appco
+    - fleet
+    - github
+  content: |
+    ---
+    name: fix-cves
+    description: Fix CVEs in deployed workloads. Use when a user asks to fix, patch or remediate vulnerabilities.
+    ---
+    1. Ask `security` which workloads and images are affected by the CVEs.
+    2. Ask `appco` whether a fixed version of each affected image is available.
+    3. Ask `fleet` which GitRepo deploys each affected workload.
+    4. Ask `github` to open a pull request in that repository bumping the image versions. Never patch the cluster directly.
 ```

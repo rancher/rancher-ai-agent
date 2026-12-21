@@ -1177,28 +1177,109 @@ class TestPlannerSkills:
         from app.services.agent.skills import Skill
         return Skill(name=name, description=f"{name} description", body=body, scope=scope)
 
-    def test_format_procedures_empty_without_skills(self):
-        from app.services.agent.planner.agent import _format_procedures
+    @staticmethod
+    def _state(request, **extra):
+        return cast(PlannerState, {"messages": [HumanMessage(content=request)], "subtasks": [], **extra})
 
-        assert _format_procedures([]) == ""
+    @staticmethod
+    def _systems(llm):
+        """System prompts of every planning call, in order."""
+        return [c.args[0][0].content for c in llm.with_structured_output.return_value.ainvoke.call_args_list]
 
-    def test_format_procedures_includes_full_skill(self):
-        from app.services.agent.planner.agent import _format_procedures
+    def test_format_skills_catalog_empty_without_skills(self):
+        from app.services.agent.planner.agent import _format_skills_catalog
 
-        text = _format_procedures([self._skill("upgrade-readiness")])
+        assert _format_skills_catalog([]) == ""
 
-        assert "Orchestration procedures" in text
-        assert "### upgrade-readiness\nupgrade-readiness description\n\n1) ask rancher\n2) ask fleet" in text
+    def test_format_skills_catalog_lists_names_and_descriptions_only(self):
+        from app.services.agent.planner.agent import _format_skills_catalog
 
-    def test_format_procedures_is_capped(self):
-        from app.services.agent.planner.agent import MAX_PROCEDURES_CHARS, _format_procedures
+        text = _format_skills_catalog([self._skill("fix-cves")])
 
-        big = "x" * (MAX_PROCEDURES_CHARS // 2)
-        text = _format_procedures([self._skill("a", body=big), self._skill("b", body=big), self._skill("c")])
+        assert "- fix-cves: fix-cves description" in text
+        assert "ask rancher" not in text
 
-        assert "### a" in text
-        assert "### b" not in text
-        assert "### c" not in text
+    @pytest.mark.asyncio
+    async def test_create_plan_without_skill_uses_a_single_call(self):
+        expected = Plan(subtasks=[SubTask(task="List clusters", agent="rancher")])
+        llm = _mock_llm(structured_response={"raw": None, "parsed": expected})
+
+        plan, _ = await _create_plan(llm, "- rancher: d", self._state("list clusters"), skills_by_name={"fix-cves": self._skill("fix-cves")})
+
+        assert plan == expected
+        assert plan.skill is None
+        assert llm.with_structured_output.return_value.ainvoke.await_count == 1
+        assert "- fix-cves: fix-cves description" in self._systems(llm)[0]
+
+    @pytest.mark.asyncio
+    @patch("app.services.agent.planner.agent._dispatch_skill_loaded_event")
+    async def test_create_plan_loads_requested_skill_and_plans_again(self, mock_event):
+        expected = Plan(subtasks=[SubTask(task="Scan CVEs", agent="security")])
+        llm = _mock_llm()
+        llm.with_structured_output.return_value.ainvoke.side_effect = [
+            {"raw": None, "parsed": Plan(skill="fix-cves")},
+            {"raw": None, "parsed": expected},
+        ]
+
+        plan, _ = await _create_plan(llm, "- security: d", self._state("fix the CVEs"), skills_by_name={"fix-cves": self._skill("fix-cves")})
+
+        assert plan.subtasks == expected.subtasks
+        assert plan.skill == "fix-cves"
+        mock_event.assert_called_once_with("fix-cves")
+        first, second = self._systems(llm)
+        assert "1) ask rancher" not in first
+        assert "Procedure to follow (written by your administrators): fix-cves" in second
+        assert "1) ask rancher\n2) ask fleet" in second
+        # The catalog is not offered again once a skill is loaded.
+        assert "- fix-cves: fix-cves description" not in second
+
+    @pytest.mark.asyncio
+    async def test_create_plan_plans_without_unknown_skill(self):
+        expected = Plan(subtasks=[SubTask(task="Scan CVEs", agent="security")])
+        llm = _mock_llm()
+        llm.with_structured_output.return_value.ainvoke.side_effect = [
+            {"raw": None, "parsed": Plan(skill="made-up")},
+            {"raw": None, "parsed": expected},
+        ]
+
+        plan, _ = await _create_plan(llm, "", self._state("fix the CVEs"), skills_by_name={"fix-cves": self._skill("fix-cves")})
+
+        assert plan.subtasks == expected.subtasks
+        assert plan.skill is None
+        assert "Procedures (written by your administrators)" not in self._systems(llm)[1]
+
+    @pytest.mark.asyncio
+    async def test_create_plan_reuses_skill_when_revising(self):
+        expected = Plan(subtasks=[SubTask(task="Scan CVEs", agent="security")])
+        llm = _mock_llm(structured_response={"raw": None, "parsed": expected})
+        state = self._state("only critical ones", skill="fix-cves")
+
+        plan, _ = await _create_plan(llm, "", state, feedback=["only critical ones"], skills_by_name={"fix-cves": self._skill("fix-cves")})
+
+        assert plan.skill == "fix-cves"
+        assert llm.with_structured_output.return_value.ainvoke.await_count == 1
+        assert "1) ask rancher" in self._systems(llm)[0]
+
+    @pytest.mark.asyncio
+    async def test_create_plan_ignores_previous_skill_for_new_request(self):
+        llm = _mock_llm(structured_response={"raw": None, "parsed": Plan(reply="Hi!")})
+
+        plan, _ = await _create_plan(llm, "", self._state("hello", skill="fix-cves"), skills_by_name={"fix-cves": self._skill("fix-cves")})
+
+        assert plan.skill is None
+        assert "1) ask rancher" not in self._systems(llm)[0]
+
+    @pytest.mark.asyncio
+    async def test_retry_quick_action_keeps_skill(self):
+        llm = _mock_llm()
+        state = self._state(RETRY_SUBTASK_REQUEST, skill="fix-cves")
+        state["subtasks"] = [{"task": "a", "agent": "security", "status": "failed"}]
+
+        plan, retry = await _create_plan(llm, "", state, previous_plan_failure_message="PLAN FAILED: x", skills_by_name={"fix-cves": self._skill("fix-cves")})
+
+        assert retry is True
+        assert plan.skill == "fix-cves"
+        llm.with_structured_output.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_planner_prompt_lists_child_skills_and_procedures(self):
@@ -1213,6 +1294,6 @@ class TestPlannerSkills:
 
         system = llm.with_structured_output.return_value.ainvoke.call_args.args[0][0].content
         assert "- rancher: Rancher agent\n\nSkills:\n- troubleshoot-crashloop: troubleshoot-crashloop description" in system
-        assert "### upgrade-readiness" in system
-        # Child skill bodies are never shown to the planner.
-        assert system.count("1) ask rancher") == 1
+        assert "- upgrade-readiness: upgrade-readiness description" in system
+        # Skill bodies are only sent once the planner asks for a skill.
+        assert "1) ask rancher" not in system

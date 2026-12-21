@@ -5,6 +5,7 @@ import (
 )
 
 // AIAgentSkillSpec defines the desired state of AIAgentSkill
+// +kubebuilder:validation:XValidation:rule="has(self.scope) && self.scope == 'supervisor' ? has(self.agents) && size(self.agents) > 0 : !has(self.agents) || size(self.agents) == 0",message="agents is required for supervisor skills and not allowed for agent skills"
 type AIAgentSkillSpec struct {
 	// Enabled indicates if this skill is available to agents
 	// +optional
@@ -16,6 +17,12 @@ type AIAgentSkillSpec struct {
 	// +kubebuilder:default=agent
 	// +optional
 	Scope string `json:"scope,omitempty"`
+
+	// Agents lists the AIAgentConfig names a supervisor skill uses. Required when
+	// scope is "supervisor", not allowed otherwise. The skill is only offered to
+	// users who can access all of these agents.
+	// +optional
+	Agents []string `json:"agents,omitempty"`
 
 	// Content is the full SKILL.md, including the YAML frontmatter
 	// with the skill name and description.

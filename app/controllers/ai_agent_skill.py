@@ -43,7 +43,7 @@ def _frontmatter_description(content: str) -> str:
 async def skill_fn(spec, name, namespace, logger, patch, **kwargs):
     """Validate an AIAgentSkill and update its status."""
     content = spec.get('content', '')
-    _, errors = validate_skill(name, content, spec.get('scope', 'agent'))
+    _, errors = validate_skill(name, content, spec.get('scope', 'agent'), spec.get('agents'))
     set_skill_status(patch, errors, _frontmatter_description(content))
 
     if errors:

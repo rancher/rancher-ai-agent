@@ -29,7 +29,8 @@ from langgraph.graph.state import CompiledStateGraph, Checkpointer
 
 from ....constants import CONTEXT_PARAMETERS_SUFFIX
 from ..supervisor import ChildAgent, _AgentCallCounter, describe_child_agent
-from ..skills import Skill
+from ..skills import Skill, format_skill_list
+from ..middleware.skills import _dispatch_skill_loaded_event
 from ..middleware import (
     _dispatch_ui_tools_event,
     UsageTrackingSummarizationMiddleware,
@@ -45,8 +46,8 @@ from .prompts import (
     PLAN_FAILED_REPLY,
     PLANNER_CANCEL_SUFFIX,
     PLANNER_FEEDBACK_SUFFIX,
-    PLANNER_PROCEDURE,
-    PLANNER_PROCEDURES_SECTION,
+    PLANNER_SKILL_SECTION,
+    PLANNER_SKILLS_CATALOG,
     PLANNER_PROMPT,
     PLANNER_RETRY_SUFFIX,
     REDUCER_PROMPT,
@@ -98,6 +99,11 @@ class Plan(BaseModel):
         description="Only when revising a previous plan from user feedback: true if the user "
         "asked to stop or cancel the plan instead of changing it.",
     )
+    skill: str | None = Field(
+        default=None,
+        description="Only when the request matches one of the listed procedures: its name. "
+        "Leave the subtasks empty, the procedure's steps are sent back to build the plan.",
+    )
 
 
 class PlannerState(TypedDict):
@@ -111,6 +117,8 @@ class PlannerState(TypedDict):
     feedback: list[str]
     retry: bool
     awaiting_input: bool
+    # Supervisor skill the current plan follows, reused when the plan is revised or retried.
+    skill: str | None
     token_usage: Annotated[dict, merge_usage]
 
 
@@ -140,8 +148,8 @@ def create_planner_agent(
         llm: The language model to use for planning and reducing.
         child_agents: A list of child agents that the planner can delegate tasks to.
         checkpointer: A checkpointer to manage state persistence.
-        skills: Supervisor-scoped (orchestration) skills. The planner has no tool loop,
-            so their full instructions are included in the planning prompt.
+        skills: Supervisor-scoped (orchestration) skills. Only their names and descriptions
+            are in the planning prompt; a skill's instructions are sent when the request matches it.
 
     Returns:
         A compiled state graph representing the planner agent.
@@ -149,7 +157,8 @@ def create_planner_agent(
     agents_by_name = {child.config.name: child for child in child_agents}
     agents_description = "\n".join(
         f"- {child.config.name}: {describe_child_agent(child)}" for child in child_agents
-    ) + _format_procedures(skills or [])
+    )
+    skills_by_name = {skill.name: skill for skill in skills or []}
     call_counter = _AgentCallCounter()
 
     # Summarizes the planner's own ``messages`` channel, which holds every turn (direct
@@ -196,6 +205,7 @@ def create_planner_agent(
             feedback,
             previous_plan_failure_message,
             previous_plan_cancellation_message,
+            skills_by_name,
         )
 
         # While revising a plan, an empty answer (e.g. the user said "stop" and the LLM
@@ -232,6 +242,7 @@ def create_planner_agent(
                 "results": [],
                 "cancelled": False,
                 "feedback": [],
+                "skill": None,
                 "messages": [reply],
                 "messages_history": [request_message, reply],
             }
@@ -275,6 +286,7 @@ def create_planner_agent(
             "cancelled": False, 
             "feedback": feedback, 
             "retry": retry, 
+            "skill": plan.skill,
             "messages_history": [request_message],
         }
 
@@ -453,27 +465,17 @@ def create_planner_agent(
     return graph.compile(checkpointer=checkpointer)
 
 
-# Upper bound of the orchestration procedures included in the planner prompt.
-MAX_PROCEDURES_CHARS = 20000
+# Upper bound of the procedures listed in the planning prompt.
+MAX_CATALOG_SKILLS = 50
 
 
-def _format_procedures(skills: list[Skill]) -> str:
-    """Return the planner prompt section with the supervisor skills, or "" when there are none."""
-    procedures: list[str] = []
-    total = 0
-    for skill in skills:
-        text = PLANNER_PROCEDURE.format(name=skill.name, description=skill.description, body=skill.body)
-        if total + len(text) > MAX_PROCEDURES_CHARS:
-            logging.warning(
-                f"Orchestration procedures exceed {MAX_PROCEDURES_CHARS} characters, "
-                f"skipping skill '{skill.name}' and the following ones"
-            )
-            break
-        procedures.append(text)
-        total += len(text)
-    if not procedures:
+def _format_skills_catalog(skills: list[Skill]) -> str:
+    """Return the planning prompt section listing the supervisor skills, or "" when there are none."""
+    if not skills:
         return ""
-    return PLANNER_PROCEDURES_SECTION.format(procedures="\n\n".join(procedures))
+    if len(skills) > MAX_CATALOG_SKILLS:
+        logging.warning(f"{len(skills)} supervisor skills available, only the first {MAX_CATALOG_SKILLS} are listed")
+    return PLANNER_SKILLS_CATALOG.format(skills=format_skill_list(skills[:MAX_CATALOG_SKILLS]))
 
 
 def _reject_plan(subtasks: list[dict], history_message: str) -> dict:
@@ -500,6 +502,7 @@ async def _create_plan(
     feedback: list[str] | None = None,
     previous_plan_failure_message: str | None = None,
     previous_plan_cancellation_message: str | None = None,
+    skills_by_name: dict[str, Skill] | None = None,
 ) -> tuple[Plan | None, bool]:
     """Generate a plan from the user's request using the LLM.
 
@@ -511,8 +514,16 @@ async def _create_plan(
     suffix is appended instead, instructing the LLM to build a brand-new, complete
     plan for the whole request rather than resuming from where the previous attempt
     stopped.
+
+    Supervisor skills are loaded on demand: the prompt only lists their names and
+    descriptions, and when the LLM answers with a skill name, the plan is built again
+    with that skill's instructions. A skill followed by the previous plan is kept when
+    revising or retrying it.
     """
+    skills_by_name = skills_by_name or {}
     request = _last_user_request(state)
+    revising = bool(previous_plan_failure_message or previous_plan_cancellation_message or feedback)
+    current_skill = skills_by_name.get(state.get("skill") or "") if revising else None
 
     # Check harcoded messages from quick actions
     if previous_plan_failure_message or previous_plan_cancellation_message:
@@ -520,13 +531,13 @@ async def _create_plan(
             # Re-run the plan that just stopped: keep the existing subtasks and only
             # reset the failed/cancelled ones to pending so execution resumes from where
             # it stopped, instead of asking the LLM for a brand-new plan.
-            return _retry_failed_subtasks(state), True
+            return _with_skill(_retry_failed_subtasks(state), current_skill), True
         if _is_quick_action(request, RESTART_PLAN_REQUEST):
             # Restart the whole plan from the beginning: reset every subtask to
             # pending instead of asking the LLM for a brand-new plan.
-            return _retry_all_subtasks(state), True
+            return _with_skill(_retry_all_subtasks(state), current_skill), True
 
-    if previous_plan_failure_message or previous_plan_cancellation_message or feedback:
+    if revising:
         # Label the request so it is not confused with the appended failure/cancellation/
         # feedback context that follows it.
         human_content = f"New user message:\n{request}"
@@ -544,12 +555,46 @@ async def _create_plan(
 
     # Earlier (summarized) conversation as context; the current request is the last
     # message and is sent below, possibly with failure/cancellation/feedback context.
-    messages = [
-        SystemMessage(content=PLANNER_PROMPT.format(agents=agents_description)),
-        *state.get("messages", [])[:-1],
-        HumanMessage(content=human_content),
-    ]
+    def planner_messages(system_suffix: str) -> list:
+        return [
+            SystemMessage(content=PLANNER_PROMPT.format(agents=agents_description + system_suffix)),
+            *state.get("messages", [])[:-1],
+            HumanMessage(content=human_content),
+        ]
 
+    if current_skill is not None:
+        return _with_skill(await _invoke_planner(llm, planner_messages(_skill_section(current_skill))), current_skill), False
+
+    plan = await _invoke_planner(llm, planner_messages(_format_skills_catalog(list(skills_by_name.values()))))
+    if plan is None or not plan.skill:
+        return plan, False
+
+    skill = skills_by_name.get(plan.skill)
+    if skill is None:
+        logging.warning(f"Planner asked for unknown skill '{plan.skill}', planning without it")
+        if plan.subtasks or plan.reply or plan.cancel:
+            return _with_skill(plan, None), False
+        return _with_skill(await _invoke_planner(llm, planner_messages("")), None), False
+
+    logging.debug(f"Planner is following skill '{skill.name}'")
+    _dispatch_skill_loaded_event(skill.name)
+    return _with_skill(await _invoke_planner(llm, planner_messages(_skill_section(skill))), skill), False
+
+
+def _skill_section(skill: Skill) -> str:
+    """Return the planning prompt section with a skill's instructions."""
+    return PLANNER_SKILL_SECTION.format(name=skill.name, body=skill.body)
+
+
+def _with_skill(plan: Plan | None, skill: Skill | None) -> Plan | None:
+    """Record on the plan the skill it follows (``None`` for no skill)."""
+    if plan is not None:
+        plan.skill = skill.name if skill else None
+    return plan
+
+
+async def _invoke_planner(llm: BaseChatModel, messages: list) -> Plan | None:
+    """Ask the LLM for a plan; ``None`` when it returns no usable plan."""
     plan: Plan | None = None
     try:
         response = await llm.with_structured_output(
@@ -567,18 +612,24 @@ async def _create_plan(
         response = cast(dict, response)
         record_usage(response.get("raw"), "planner")
         candidate = response.get("parsed")
-        if isinstance(candidate, Plan) and (candidate.subtasks or candidate.reply or candidate.cancel):
+        if _is_usable_plan(candidate):
             plan = candidate
         else:
             # Some models (e.g. gpt-oss-20b on bedrock_converse) emit the plan as
             # plain text/JSON instead of a tool call, so tool-call-based structured
             # output yields parsed=None. Recover the JSON from the raw message text.
             candidate = _parse_plan_from_raw(response.get("raw"))
-            if candidate is not None and (candidate.subtasks or candidate.reply or candidate.cancel):
+            if _is_usable_plan(candidate):
                 logging.debug("Planner recovered plan from raw message text.")
                 plan = candidate
 
-    return plan, False
+    return plan
+
+
+def _is_usable_plan(candidate: object) -> bool:
+    return isinstance(candidate, Plan) and bool(
+        candidate.subtasks or candidate.reply or candidate.cancel or candidate.skill
+    )
 
 
 async def _handle_failure_actions(

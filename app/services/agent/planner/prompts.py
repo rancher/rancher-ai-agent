@@ -46,16 +46,20 @@ Rules you MUST follow:
   markdown code fences, or any text before or after the JSON.
 """
 
-PLANNER_PROCEDURES_SECTION = """
+PLANNER_SKILLS_CATALOG = """
 
-Orchestration procedures (written by your administrators):
-When the user's request matches one of these procedures, build the plan by following its steps,
-assigning each step to the agent it names.
+Procedures (written by your administrators):
+Some requests must follow a procedure. When the user's request matches the description of
+one of these procedures, do not build the plan yet: return only {{"skill": "<procedure name>"}}
+and you will receive the procedure's steps. This is the only case where the plan has no
+subtasks, reply or cancel.
 
-{procedures}"""
+{skills}"""
 
-PLANNER_PROCEDURE = """### {name}
-{description}
+PLANNER_SKILL_SECTION = """
+
+Procedure to follow (written by your administrators): {name}
+Build the plan by following its steps, assigning each step to the agent it names.
 
 {body}"""
 

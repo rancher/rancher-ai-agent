@@ -50,6 +50,7 @@ metadata:
 spec:
   enabled: true
   scope: agent            # agent | supervisor
+  # agents: [rancher, fleet]   # required for (and only allowed on) supervisor skills
   content: |              # full SKILL.md, including frontmatter
     ---
     name: troubleshoot-crashloop
@@ -136,13 +137,13 @@ Without the skill, an agent with no MCP server could only give a generic, made-u
 ## Per-agent vs supervisor skills
 
 - **Child agents** own most skills, since skills describe tools and tools belong to children.
-- **Supervisor/planner** get `scope: supervisor` skills: orchestration procedures, e.g. *"Upgrade readiness: 1) ask `rancher` for node/workload health, 2) ask `fleet` for non-ready GitRepos, 3) combine into a go/no-go table"*.
+- **Supervisor/planner** get `scope: supervisor` skills: orchestration procedures that span several agents and encode order or policy the model can't infer from agent descriptions, e.g. *"Fix CVEs: 1) ask `security` for affected images, 2) ask `appco` for fixed versions, 3) ask `fleet` which GitRepo deploys them, 4) ask `github` to open a PR. Never patch the cluster directly."*
   - Supervisor mode: same `SkillsMiddleware` on the supervisor.
-  - Planner mode: catalog in the planner prompt; `_create_plan` loads the skill so subtasks follow it (a skill is basically a plan template).
+  - Planner mode: only the catalog is in the planning prompt. When a request matches, the planner answers `{"skill": "<name>"}` and `_create_plan` plans again with that skill's body (one extra LLM call, only when a skill matches). The skill is kept in state, so plan feedback and retries keep following it.
   - Single-agent mode: supervisor skills are ignored.
 - Child skill **names/descriptions** are appended to each child's tool description seen by the supervisor, to improve routing.
 
-**RBAC:** child skills are visible only through accessible agents (free). Supervisor skills can declare `metadata.agents: "rancher,fleet"` and are hidden if any listed agent is inaccessible. Per-skill RBAC (`resourceNames`) can come later.
+**RBAC:** child skills are visible only through accessible agents (free). Supervisor skills must list the agents they use in `spec.agents` (enforced by a CEL rule on the CRD and by the skill validation) and are hidden if any listed agent is inaccessible. Per-skill RBAC (`resourceNames`) can come later.
 
 ---
 

@@ -1,0 +1,97 @@
+# Supervisor skill that orchestrates the built-in `fleet` and `rancher` agents and
+# the `github` agent (GitHub MCP server) to fix workloads deployed with Fleet by
+# opening a pull request in the Git repository, instead of changing the cluster.
+#
+# Supervisor skills don't need to be listed in any AIAgentConfig. They are offered
+# to the supervisor/planner only for users who can access every agent in spec.agents.
+apiVersion: ai.cattle.io/v1alpha1
+kind: AIAgentSkill
+metadata:
+  name: fix-failing-gitrepos
+  namespace: cattle-ai-agent-system
+spec:
+  enabled: true
+  scope: supervisor
+  agents:
+    - fleet
+    - rancher
+    - github
+  content: |
+    ---
+    name: fix-failing-gitrepos
+    description: Find the Fleet GitRepos that are failing, find out why with the cluster state, and open a GitHub pull request that fixes the manifests. Use when a user asks to fix, repair or remediate failing GitRepos, Fleet deployments or GitOps applications, or to open a PR that fixes a problem in a cluster managed with Fleet.
+    ---
+    # Fix failing GitRepos with a pull request
+
+    The cluster is managed with Fleet: Git is the source of truth. Never change the
+    cluster directly (no patch, create or delete through the `rancher` agent), since
+    Fleet would revert it. Every fix goes through a pull request.
+
+    The plan always has three steps, one per agent: 1) `fleet`, 2) `rancher`,
+    3) `github`. Run them in order, even when the outcome of a step is not known
+    yet: each step needs the output of the previous one, so pass the names,
+    clusters, paths and error messages along in each request.
+
+    ## 1. Find the failing GitRepos (`fleet`)
+
+    Ask `fleet` to list the GitRepos in the workspace the user gave (if none, both
+    `fleet-default` for downstream clusters and `fleet-local` for the local cluster)
+    and, for every GitRepo that is not Ready, return:
+
+    - name, workspace, `spec.repo`, `spec.branch` (or `spec.revision`), `spec.paths`
+      and the deployed commit (`status.commit`);
+    - the Ready/Accepted/Stalled conditions and their messages;
+    - each non-ready Bundle with its state and message, and each non-ready resource
+      (kind, namespace, name, state, message) with the clusters where it fails.
+
+    If the user named a GitRepo, only analyze that one. If no GitRepo is failing,
+    stop and report that everything is Ready.
+
+    ## 2. Find the root cause (`rancher`), only when needed
+
+    Classify each failure from the `fleet` output first:
+
+    - **Fleet-level errors**, the manifests never reached the cluster: Git clone or
+      authentication errors, invalid YAML, Helm template or values errors, missing
+      chart, `fleet.yaml` errors. The message from step 1 is already the root cause:
+      skip to step 3.
+    - **Workload errors**, the resources were applied but are not ready (bundle state
+      `NotReady`, `ErrApplied`, `WaitApplied` or `Modified`): ask `rancher` to
+      troubleshoot each failing resource, giving the cluster, namespace, kind and
+      name from step 1. Ask for the root cause with its evidence (container state,
+      log lines, missing ConfigMap/Secret, resource limits, events) and for the
+      field of the manifest that has to change. Ask it explicitly to not modify the
+      cluster.
+
+    If the root cause is not in the manifests (e.g. the cluster has no capacity, a
+    node is down, an external service is unavailable), do not open a PR for it:
+    report the cause and the suggested action to the user, and go on with the
+    other GitRepos.
+
+    ## 3. Open the pull request (`github`)
+
+    Give `github` the repository URL (`spec.repo`), the base branch (`spec.branch`),
+    the paths (`spec.paths`), the root cause and the change to make, and ask it to:
+
+    1. Find the file that defines the failing resource under those paths (the
+       manifest, the Helm `values.yaml` or the `fleet.yaml`) with
+       `get_file_contents` or `search_code`.
+    2. Check with `list_pull_requests` that there is no open PR for the same fix.
+    3. Create a branch `fleet-fix/<gitrepo-name>-<short-description>` from the base
+       branch with `create_branch`.
+    4. Commit the smallest change that fixes the root cause with
+       `create_or_update_file` (or `push_files` when several files change). Keep
+       the formatting of the file and do not change anything unrelated.
+    5. Open the PR against the base branch with `create_pull_request`. The title
+       says what is fixed; the body includes the GitRepo and workspace, the
+       affected clusters and resources, the error reported by Fleet, the root cause
+       with its evidence, and the change made.
+
+    One PR per GitRepo and root cause. If the repository is not on GitHub, or the
+    file can't be found, report the exact change to make instead of a PR.
+
+    ## Final answer
+
+    Summarize for the user with a table: GitRepo, workspace, root cause, action
+    (PR link, or what to do when no PR was opened). Remind them that Fleet deploys
+    the fix once the PR is merged.

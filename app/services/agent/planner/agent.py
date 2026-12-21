@@ -557,7 +557,8 @@ async def _create_plan(
     # message and is sent below, possibly with failure/cancellation/feedback context.
     def planner_messages(system_suffix: str) -> list:
         return [
-            SystemMessage(content=PLANNER_PROMPT.format(agents=agents_description + system_suffix)),
+            # Appended after the rules: the skill catalog and the skill's procedure refine them.
+            SystemMessage(content=PLANNER_PROMPT.format(agents=agents_description) + system_suffix),
             *state.get("messages", [])[:-1],
             HumanMessage(content=human_content),
         ]

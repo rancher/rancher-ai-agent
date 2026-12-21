@@ -79,7 +79,7 @@ Class-based `AgentMiddleware` in `app/services/agent/middleware/skills.py`:
 - **`wrap_model_call`**: adds `## Available skills` (`- name: description` per skill) and the instruction *"When a request matches a skill, call `load_skill` before acting and follow it."*
 - **`load_skill(name)`**: returns the skill body.
 - **State `loaded_skills: list[str]`**: for the UI and to avoid reloading. Middleware state channels are LastValue, so read and merge the full value in every hook.
-- **UI event** when a skill is loaded (like `_dispatch_subagent_event`): "Using skill: *troubleshoot-crashloop*".
+- **UI event** when a skill is loaded (like `_dispatch_subagent_event`), see [UI notification](#ui-notification).
 - **Summarization** may drop loaded skill content; the catalog stays in the system prompt so the model can reload it.
 
 Placed after `MessagesHistoryMiddleware`, before summarization, and only added when the agent has skills (no cost otherwise).
@@ -147,6 +147,33 @@ Without the skill, an agent with no MCP server could only give a generic, made-u
 
 ---
 
+## How a skill is selected
+
+The model selects skills, the user doesn't. The only input is the skill's frontmatter `description`, so it must say what the skill does **and when to use it** (*"... Use when a user asks why a workload is crashing"*). The body is never seen before the skill is selected.
+
+| Where | What the model sees | How it selects a skill |
+|---|---|---|
+| Child agent | `## Available skills` catalog (`- name: description`) in its system prompt | Calls the `load_skill(name)` tool; the body comes back as the tool result and the agent follows it. An unknown name returns the list of available skills. |
+| Supervisor (routing) | Each child's tool description plus its skill names/descriptions | Picks the child agent; the child then loads the skill itself. The supervisor never loads a child's skill body. |
+| Supervisor (orchestration) | Catalog of the `scope: supervisor` skills in its system prompt | Same `load_skill(name)` tool as a child agent. |
+| Planner | Catalog of the `scope: supervisor` skills in the planning prompt | Answers `{"skill": "<name>"}` instead of a plan; `_create_plan` plans again with the skill body. The skill is kept in `PlannerState.skill`, so feedback, retry and restart follow it without selecting it again. An unknown name is ignored and the request is planned without a skill. |
+
+A skill stays selected for the rest of the conversation (its body is in the message history), until summarization drops it; the catalog is still in the prompt, so the model can load it again.
+
+Users can't select a skill explicitly yet. *Future:* user-triggered skills (`/troubleshoot-crashloop`), sent by the UI as an instruction to load that skill.
+
+### UI notification
+
+Every time a skill is selected (each `load_skill` call, or the planner selecting a supervisor skill), the agent sends a LangChain custom event `skill_loaded`. The WebSocket handler forwards custom events as they are, so the UI receives this message:
+
+```
+<skill-loaded>{"name": "troubleshoot-crashloop"}</skill-loaded>
+```
+
+It works from child agents too: they run inside the supervisor's tool call, so their events reach the same stream (the `no-stream` tag only filters LLM text). The UI can show it like the sub-agent events, e.g. "Using skill *troubleshoot-crashloop*".
+
+---
+
 ## User flows
 
 **Admin:** creates an `AIAgentSkill` (UI or `kubectl`), adds it to agents' `spec.skills` or sets `scope: supervisor`, checks the status for warnings. New chat sessions pick it up (skills load per WebSocket connection, like tools). Optionally creates a skills-only agent, e.g. "Cluster Requests" (see [MCP becomes optional](#3-mcp-becomes-optional)).
@@ -163,14 +190,14 @@ sequenceDiagram
     Note over S: child descriptions + child skill names
     S->>C: invoke("diagnose restarting pod payments-api")
     C->>C: load_skill("troubleshoot-crashloop")
-    C-->>U: event: Using skill "troubleshoot-crashloop"
+    C-->>U: skill-loaded message (troubleshoot-crashloop)
     C->>M: getResource / getPodLogs
     M-->>C: results
     C-->>S: diagnosis
     S-->>U: final answer
 ```
 
-The user doesn't pick skills; the model activates them. Human validation still applies to any write. *Future:* user-triggered skills (`/troubleshoot-crashloop`).
+The user doesn't pick skills; the model activates them (see [How a skill is selected](#how-a-skill-is-selected)). Human validation still applies to any write.
 
 ---
 

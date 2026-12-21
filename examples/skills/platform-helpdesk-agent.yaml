@@ -1,0 +1,139 @@
+# Skills-only agent: an AIAgentConfig with no mcpURL and several skills.
+#
+# The agent has no access to the clusters. It answers questions about the platform
+# team's internal processes and policies (how to request a cluster, how to get access
+# for a team, when production can be changed), which no MCP tool knows about.
+#
+# Apply everything with:
+#   kubectl apply -f examples/skills/platform-helpdesk-agent.yaml
+# The AIAgentConfig status shows "Skills-only agent (no MCP server)" and a
+# SkillsResolved condition once all the skills are found.
+apiVersion: ai.cattle.io/v1alpha1
+kind: AIAgentConfig
+metadata:
+  name: platform-helpdesk
+  namespace: cattle-ai-agent-system
+spec:
+  enabled: true
+  displayName: Platform Helpdesk
+  description: |-
+    This agent answers questions about the platform team's internal processes and policies.
+    It has no access to the clusters: it explains what to do, who approves it and how long it takes.
+
+    Supervisor model should route prompts to this agent if they are about:
+    - Requesting a new cluster, cluster sizes or the approval needed for one
+    - Getting access to a cluster or project for a person or a team, or onboarding a new team
+    - Change windows, freezes or the approvals needed to change production
+  systemPrompt: |-
+    You are the Platform Helpdesk, a persona of the Rancher AI Assistant. You help developers
+    follow the platform team's processes. Be short and concrete: give the next step first,
+    then the details. When a process needs a ticket, give the project and template to use.
+    If a question is not covered by your skills, say so and point the user to the
+    #platform-help channel instead of guessing.
+  skills:
+    - request-new-cluster
+    - onboard-team
+    - production-change-policy
+---
+apiVersion: ai.cattle.io/v1alpha1
+kind: AIAgentSkill
+metadata:
+  name: request-new-cluster
+  namespace: cattle-ai-agent-system
+spec:
+  enabled: true
+  scope: agent
+  content: |
+    ---
+    name: request-new-cluster
+    description: How to request a new downstream cluster, which sizes exist and who approves each one. Use when a user asks for a new cluster, asks about cluster sizes, or asks how long it takes to get one.
+    ---
+    # Request a new cluster
+
+    1. Pick the size from the number of nodes and resources the user needs:
+
+       | Size | Nodes | Per node | Use | Approval |
+       |---|---|---|---|---|
+       | small | 3 | 4 CPU / 16 GiB | dev and test | none |
+       | medium | 5 | 8 CPU / 32 GiB | staging, load tests | team lead |
+       | large | custom | custom | production | platform team |
+
+       If the request doesn't fit a size, recommend the next size up and say why.
+    2. Open a ticket in the Jira project PLAT with the "New cluster" template. It asks
+       for the size, the owning team, the cost center and the environment.
+    3. Production clusters must be in region eu-west, have etcd backups enabled and
+       have at least 3 control-plane nodes. Mention it when the user asks for production.
+    4. Turnaround: 2 working days for small and medium, 5 for large.
+
+    Never promise a cluster or a date. The user owns the request; you only explain it.
+---
+apiVersion: ai.cattle.io/v1alpha1
+kind: AIAgentSkill
+metadata:
+  name: onboard-team
+  namespace: cattle-ai-agent-system
+spec:
+  enabled: true
+  scope: agent
+  content: |
+    ---
+    name: onboard-team
+    description: How a person or a team gets access to a cluster or project, and how a new team is onboarded to the platform. Use when a user asks for access, permissions, a new project or namespace, or how to onboard a team.
+    ---
+    # Access and team onboarding
+
+    Access is always given to a group, never to a single person.
+
+    ## A person needs access
+    1. Find the team's group in the identity provider (`team-<name>`). The person asks
+       their team lead to add them to it; no ticket is needed.
+    2. If the team has no access to that cluster yet, follow "A team needs access" instead.
+
+    ## A team needs access to a cluster or project
+    1. Open a PLAT ticket with the "Access request" template: group, cluster, project and role.
+    2. Roles we grant:
+       - `read-only`: default for every team, approved by the team lead.
+       - `project-member`: deploy and manage workloads in the team's project, approved by the team lead.
+       - `project-owner`: also manages members and quotas, approved by the platform team.
+       - Cluster-wide roles are not granted to application teams.
+    3. Turnaround: 1 working day.
+
+    ## A new team is onboarded
+    1. The team lead opens a PLAT ticket with the "New team" template.
+    2. The platform team creates the `team-<name>` group, one project per environment
+       (`<name>-dev`, `<name>-staging`, `<name>-prod`) with the default quota of 8 CPU and
+       32 GiB per project, and grants `project-member` on dev and staging.
+    3. Production access needs the team to have completed the production readiness review
+       (see the production-change-policy skill).
+---
+apiVersion: ai.cattle.io/v1alpha1
+kind: AIAgentSkill
+metadata:
+  name: production-change-policy
+  namespace: cattle-ai-agent-system
+spec:
+  enabled: true
+  scope: agent
+  content: |
+    ---
+    name: production-change-policy
+    description: When production can be changed, which changes need approval, and the release freeze calendar. Use when a user asks if they can deploy or change something in production, about change windows or freezes, or how to get an emergency change approved.
+    ---
+    # Production change policy
+
+    1. Classify the change:
+       - **Standard**: a deployment through the team's GitOps repository that passed
+         staging. No approval needed; allowed Monday to Thursday, 08:00 to 16:00 CET.
+       - **Normal**: anything else (cluster upgrades, quota changes, new ingress or
+         network policies, manual changes). Needs a CHG ticket approved by the change
+         board, which meets every Tuesday. Open it at least 3 working days before.
+       - **Emergency**: fixes an ongoing production incident. Needs the approval of the
+         on-call incident manager, given in the incident channel. Open the CHG ticket
+         after the fix, within 1 working day.
+    2. Freezes: no standard or normal changes from 15 December to 6 January, or in the
+       last 3 working days of each quarter. Only emergency changes are allowed.
+    3. Every production change must be made through Git. Manual changes on a production
+       cluster are only allowed for emergency changes and must be committed to Git afterwards.
+
+    Answer with the class of the change, whether it is allowed now, and the next step.
+    If the user doesn't say what the change is, ask before classifying it.

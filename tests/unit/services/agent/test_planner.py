@@ -1234,6 +1234,23 @@ class TestPlannerSkills:
         assert "- fix-cves: fix-cves description" not in second
 
     @pytest.mark.asyncio
+    @patch("app.services.agent.planner.agent._dispatch_skill_loaded_event")
+    async def test_create_plan_puts_skill_after_the_rules(self, _mock_event):
+        llm = _mock_llm()
+        llm.with_structured_output.return_value.ainvoke.side_effect = [
+            {"raw": None, "parsed": Plan(skill="fix-cves")},
+            {"raw": None, "parsed": Plan(subtasks=[SubTask(task="Scan CVEs", agent="security")])},
+        ]
+
+        await _create_plan(llm, "- security: d", self._state("fix the CVEs"), skills_by_name={"fix-cves": self._skill("fix-cves")})
+
+        first, second = self._systems(llm)
+        # The procedure must override the "simple request -> one subtask" rule, so it comes after it.
+        assert second.index("Rules you MUST follow") < second.index("Procedure to follow")
+        assert "Create one subtask per step of the procedure" in second
+        assert first.index("Rules you MUST follow") < first.index("- fix-cves: fix-cves description")
+
+    @pytest.mark.asyncio
     async def test_create_plan_plans_without_unknown_skill(self):
         expected = Plan(subtasks=[SubTask(task="Scan CVEs", agent="security")])
         llm = _mock_llm()

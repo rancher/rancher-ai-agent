@@ -447,8 +447,17 @@ def _create_default_ai_agent_config_crds(api: client.CustomObjectsApi):
                 logging.error(f"Failed to create AIAgentConfig {crd['metadata']['name']}: {e}")
 
 
+# Spec fields of the built-in AIAgentConfigs that users own: they are not compared
+# for drift and never overwritten, so users can disable a built-in agent or add
+# skills to it.
+USER_MANAGED_SPEC_FIELDS = frozenset({"enabled", "skills"})
+
+
 def _update_default_ai_agent_config_crds(api: client.CustomObjectsApi, existing_items: list):
-    """Check built-in AIAgentConfigs for spec drift and patch them if changed."""
+    """Check built-in AIAgentConfigs for spec drift and patch them if changed.
+
+    Fields in ``USER_MANAGED_SPEC_FIELDS`` keep the user's value.
+    """
     existing_by_name = {
         item["metadata"]["name"]: item for item in existing_items
     }
@@ -477,16 +486,15 @@ def _update_default_ai_agent_config_crds(api: client.CustomObjectsApi, existing_
             continue
 
         # Compare spec fields that we manage
-        desired_spec = default_crd["spec"]
+        desired_spec = {
+            key: value for key, value in default_crd["spec"].items()
+            if key not in USER_MANAGED_SPEC_FIELDS
+        }
         current_spec = existing.get("spec", {})
 
-        needs_update = False
-        for key, desired_value in desired_spec.items():
-            if key == "enabled":
-                continue
-            if current_spec.get(key) != desired_value:
-                needs_update = True
-                break
+        needs_update = any(
+            current_spec.get(key) != desired_value for key, desired_value in desired_spec.items()
+        )
 
         if not needs_update:
             logging.debug(f"AIAgentConfig {name} is up to date")

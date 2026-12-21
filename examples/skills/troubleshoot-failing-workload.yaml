@@ -1,0 +1,79 @@
+# Agent skill for the built-in `rancher` agent.
+#
+# Enable it by adding the skill to the rancher AIAgentConfig:
+#   kubectl -n cattle-ai-agent-system patch aiagentconfig rancher --type merge \
+#     -p '{"spec":{"skills":["troubleshoot-failing-workload"]}}'
+apiVersion: ai.cattle.io/v1alpha1
+kind: AIAgentSkill
+metadata:
+  name: troubleshoot-failing-workload
+  namespace: cattle-ai-agent-system
+spec:
+  enabled: true
+  scope: agent
+  content: |
+    ---
+    name: troubleshoot-failing-workload
+    description: Find the root cause of a failing workload (Deployment, StatefulSet, DaemonSet or Pod) in a Rancher-managed cluster. Use when a user asks why a workload is not ready, crashing, restarting, stuck in Pending, CrashLoopBackOff, ImagePullBackOff, OOMKilled or CreateContainerConfigError, or asks to check the health of the workloads in a namespace.
+    ---
+    # Troubleshoot a failing workload
+
+    Follow these steps in order. Do not skip the evidence gathering: every
+    conclusion must come from the tool output.
+
+    ## 1. Locate the workload
+
+    - If the user did not give the cluster, call `listClusters` and ask which one
+      only if there is more than one candidate.
+    - If the user named a Deployment, call `getDeployment` (name, namespace, cluster).
+      It returns the Deployment and its Pods.
+    - If the user named a Pod, go to step 2 with that Pod.
+    - If the user only gave a namespace, or asked "what is failing", call
+      `listKubernetesResources` with `kind: Pod`, the namespace (empty for all) and
+      `jsonPath: @.status.phase!="Running" && @.status.phase!="Succeeded"`.
+      Pods in `Running` can still be failing, so also look for containers with a
+      high `restartCount` or `ready: false`.
+    - For a StatefulSet or DaemonSet use `getKubernetesResource`, then list its Pods
+      with `listKubernetesResources` and the workload's `spec.selector.matchLabels`
+      as `labelSelector`.
+
+    ## 2. Inspect one failing Pod
+
+    Call `inspectPod` on the most recent failing Pod. It returns the owner, the
+    CPU/memory consumption and the logs. Classify the failure with the container
+    state and the logs:
+
+    | Symptom | Usual cause | Where to look next |
+    |---|---|---|
+    | `ImagePullBackOff` / `ErrImagePull` | wrong image name or tag, private registry without `imagePullSecrets` | image in the Pod spec, Secret named in `imagePullSecrets` |
+    | `CrashLoopBackOff` with an error in the logs | application error, bad config or missing env var | logs, ConfigMaps and Secrets referenced by the Pod |
+    | `OOMKilled` (`lastState.terminated.reason`) | memory limit too low | memory usage vs `resources.limits.memory` |
+    | `CreateContainerConfigError` | missing ConfigMap, Secret or key | `getKubernetesResource` on each referenced ConfigMap/Secret |
+    | `Pending` | not enough CPU/memory, node selector/taints, unbound PVC | `getClusterResourceUsage`, `getNodeMetrics`, the PVC |
+    | Readiness/liveness probe failures | wrong probe port/path, slow startup | probe definition vs the container ports and logs |
+
+    If the logs are empty because the container is restarting, look at
+    `lastState.terminated` (exit code and reason).
+
+    ## 3. Confirm the root cause
+
+    Fetch the resource the cause points to (ConfigMap, Secret, PVC, node usage)
+    before stating it. If two causes are possible, say which one the evidence
+    supports and what would confirm the other.
+
+    ## 4. Propose the fix
+
+    - Check who manages the workload before proposing a change on the cluster:
+      the labels/annotations `objectset.rio.cattle.io/hash`, `app.kubernetes.io/managed-by: Helm`
+      or `fleet.cattle.io/*` mean that it is deployed by Fleet or Helm. In that case
+      do NOT patch the cluster (the change would be reverted); show the change to
+      make in the source (Git repository or Helm values) instead.
+    - Otherwise, show the exact change as YAML and, if the user wants it applied,
+      use `patchKubernetesResource` with a JSON patch.
+
+    ## Answer format
+
+    1. One-line summary: workload, cluster, namespace and the root cause.
+    2. Evidence: the container state, the relevant log lines and the resource that
+       confirms the cause.
+    3. Fix: the YAML change, and who should apply it (cluster or Git/Helm source).

@@ -59,7 +59,16 @@ subtasks, reply or cancel.
 PLANNER_SKILL_SECTION = """
 
 Procedure to follow (written by your administrators): {name}
-Build the plan by following its steps, assigning each step to the agent it names.
+The user's request matches this procedure, so the plan MUST follow it. This overrides the
+rule about returning a single subtask for simple requests:
+- Create one subtask per step of the procedure, in the same order, assigned to the agent
+  the step names. Never merge several steps into one subtask, even when they use the same agent.
+- Put the step's instructions (what to collect, what to check, what to return) in the
+  subtask's "additional_info", so the agent can carry them out on its own.
+- Keep conditional or data-dependent steps (e.g. "only when needed", "for every failing
+  resource"): the agent receives the results of the previous subtasks and decides from them.
+  Do not drop a step because you don't know its outcome yet.
+- Only skip a step when the user's message already rules it out.
 
 {body}"""
 

@@ -334,6 +334,46 @@ def test_update_ignores_enabled_field_change():
     mock_api.create_namespaced_custom_object.assert_not_called()
 
 
+def test_update_ignores_skills_field_change():
+    """Verify that adding skills to a built-in agent does not trigger a patch."""
+    mock_api = MagicMock()
+
+    existing_items = [
+        {
+            "metadata": {"name": d["metadata"]["name"]},
+            "spec": {**d["spec"], "skills": ["troubleshoot-failing-workload"]},
+        }
+        for d in _get_default_ai_agent_config_crds()
+    ]
+
+    _update_default_ai_agent_config_crds(mock_api, existing_items)
+
+    mock_api.patch_namespaced_custom_object.assert_not_called()
+    mock_api.create_namespaced_custom_object.assert_not_called()
+
+
+def test_update_patch_keeps_user_managed_fields():
+    """Verify the drift patch does not overwrite enabled or skills set by the user."""
+    mock_api = MagicMock()
+
+    existing_items = []
+    for d in _get_default_ai_agent_config_crds():
+        spec = {**d["spec"]}
+        if d["metadata"]["name"] == "rancher":
+            spec["description"] = "outdated description"
+            spec["enabled"] = False
+            spec["skills"] = ["troubleshoot-failing-workload"]
+        existing_items.append({"metadata": {"name": d["metadata"]["name"]}, "spec": spec})
+
+    _update_default_ai_agent_config_crds(mock_api, existing_items)
+
+    mock_api.patch_namespaced_custom_object.assert_called_once()
+    patched_spec = mock_api.patch_namespaced_custom_object.call_args.kwargs["body"]["spec"]
+    assert patched_spec["description"] != "outdated description"
+    assert "enabled" not in patched_spec
+    assert "skills" not in patched_spec
+
+
 def test_rancher_agent_human_validation_tools():
     """Verify the rancher agent requires human validation for its write tools."""
     defaults = {d["metadata"]["name"]: d for d in _get_default_ai_agent_config_crds()}

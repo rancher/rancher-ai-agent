@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import pytest
 import json
 import asyncio
@@ -23,7 +24,7 @@ from app.routers.websocket import (
     WebSocketRequest,
 )
 from app.constants import STOP_TAG, STOP_CANCEL_REPLY, STOP_CONTEXT_REPLY, STOP_REASON_PLANNING_MANUAL, STOP_REASON_MESSAGE_MANUAL, STOP_REASON_NEW_REQUEST
-from app.services.agent._constants import NeedsOauth2
+from app.services.agent._constants import NeedsOauth2, NoAgentAvailableError
 from app.services.agent.supervisor import SupervisorGraph
 from app.services.oauth2.models import OAuth2Canceled
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -45,6 +46,7 @@ class MockWebSocket:
         self.client = MagicMock()
         self.client.host = "fake_client_host"
         self.client_state = WebSocketState.CONNECTED
+        self.state = SimpleNamespace()
         self._receive_queue = messages or []
         self._send_queue = []
         self.app = MagicMock()
@@ -107,6 +109,31 @@ async def test_websocket_endpoint(mock_dependencies):
     assert call_kwargs['websocket'] == mock_ws
     assert call_kwargs['agent'] == mock_dependencies["agent"]
 
+
+
+@pytest.mark.asyncio
+async def test_websocket_endpoint_closes_mcp_sessions_on_disconnect(mock_dependencies):
+    """MCP sessions held open for the chat are closed once the WebSocket ends."""
+    mock_ws = MockWebSocket(messages=["test message"])
+    closed = AsyncMock()
+    mock_ws.state.mcp_sessions = {"agent": MagicMock(client=MagicMock(close=closed))}
+
+    await websocket_endpoint(mock_ws, None, MagicMock())
+
+    closed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_websocket_endpoint_closes_mcp_sessions_when_build_fails(mock_dependencies):
+    """MCP sessions opened before agent creation failed are still closed."""
+    mock_ws = MockWebSocket(messages=[])
+    closed = AsyncMock()
+    mock_ws.state.mcp_sessions = {"agent": MagicMock(client=MagicMock(close=closed))}
+    mock_dependencies["build_agent"].side_effect = NoAgentAvailableError("no agents")
+
+    await websocket_endpoint(mock_ws, None, MagicMock())
+
+    closed.assert_awaited_once()
 
 @pytest.mark.asyncio
 async def test_websocket_endpoint_context_message(mock_dependencies):

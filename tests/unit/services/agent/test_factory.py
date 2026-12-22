@@ -1114,3 +1114,62 @@ async def test_reopen_closes_new_session_when_listing_tools_fails(mock_update_st
     assert adapter.client.is_connected()
 
     await close_mcp_sessions(websocket)
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._update_agent_status')
+async def test_parallel_tool_calls_after_lost_session_recover_on_next_call(mock_update_status):
+    """Verify parallel tool calls on a lost session never leave the agent stuck, with a real MCPAdapter over HTTP.
+
+    Parallel calls reopen the session without coordination, so some of them fail: a call can
+    use the new session before its tools are listed (-32020), or another call's close() can stop
+    it. That is accepted. What must hold is that every call returns and the next call works,
+    i.e. no session is left open without the x-mcp-header map, which would fail every later call
+    with -32020 without reopening it. Call start times are staggered to hit different interleavings.
+    """
+    import asyncio
+    import random
+    from fastmcp import FastMCP, Client
+    from fastmcp.server.dependencies import get_http_headers
+    from langchain.mcp import MCPAdapter
+    from pydantic import Field
+    from typing import Annotated
+
+    server = FastMCP("test")
+
+    @server.tool
+    def whoami(owner: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Owner"})]) -> str:
+        """Return the Mcp-Param-Owner header the server received."""
+        return get_http_headers().get("mcp-param-owner", "<missing>")
+
+    rng = random.Random(0)
+
+    async with _serve_over_http(server) as url:
+        adapter = MCPAdapter(Client(url))
+        websocket = MagicMock()
+        websocket.state = SimpleNamespace()
+        mock_config = MagicMock(toolset=None)
+        mock_config.name = "TestAgent"
+
+        with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
+            tools = await _load_mcp_tools(mock_config, websocket)
+
+        async def call_after(delay):
+            await asyncio.sleep(delay)
+            return await tools[0].ainvoke({"owner": "rancher"})
+
+        for _ in range(15):
+            # End the session's background task, as a dropped connection does.
+            state = adapter.client._session_state
+            state.stop_event.set()
+            await state.session_task
+
+            calls = [call_after(rng.uniform(0, 0.02)) for _ in range(rng.randint(2, 5))]
+            # Each call returns its result or error as content instead of raising or hanging.
+            await asyncio.wait_for(asyncio.gather(*calls), timeout=30)
+
+            result = await asyncio.wait_for(tools[0].ainvoke({"owner": "rancher"}), timeout=30)
+            assert result[0]["text"] == "rancher"
+
+        await close_mcp_sessions(websocket)
+        assert not adapter.client.is_connected()

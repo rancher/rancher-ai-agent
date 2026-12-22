@@ -1034,9 +1034,10 @@ async def test_tool_call_reopens_session_after_connection_dropped(mock_update_st
 
 @pytest.mark.asyncio
 @patch('app.services.agent.factory._update_agent_status')
-async def test_tool_call_reopens_session_the_server_no_longer_knows(mock_update_status):
-    """Verify a tool call rejected because the MCP server lost the session (e.g. it restarted quickly)
-    returns the error, asks the model to call it again, and opens a new session so that call works."""
+async def test_tool_call_reopens_session_after_other_invalid_request_error(mock_update_status):
+    """Verify a tool call rejected with an INVALID_REQUEST error that doesn't say the session is unknown
+    isn't retried, as the server may have run it: it returns the error, asks the model to call it again,
+    and opens a new session so that call works."""
     from fastmcp import FastMCP, Client
     from langchain.mcp import MCPAdapter
     from mcp.shared.exceptions import MCPError
@@ -1058,8 +1059,7 @@ async def test_tool_call_reopens_session_the_server_no_longer_knows(mock_update_
         tools = await _load_mcp_tools(mock_config, websocket)
     expired_session = adapter.client.session
 
-    # The restarted server rejects every request on the old session.
-    rejected = AsyncMock(side_effect=MCPError(INVALID_REQUEST, "Session terminated"))
+    rejected = AsyncMock(side_effect=MCPError(INVALID_REQUEST, "server answered a request with 202 Accepted"))
     with patch.object(expired_session, "call_tool", rejected):
         result = await tools[0].ainvoke({})
 
@@ -1073,6 +1073,92 @@ async def test_tool_call_reopens_session_the_server_no_longer_knows(mock_update_
 
     await close_mcp_sessions(websocket)
     assert not adapter.client.is_connected()
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._update_agent_status')
+async def test_tool_call_on_session_the_server_forgot_is_retried_on_new_session(mock_update_status):
+    """Verify a tool call on a session the MCP server no longer knows (e.g. it expired it after being idle)
+    runs on a new session, without the model having to call the tool again, with a real MCPAdapter over HTTP.
+
+    The server answers the unknown session with 404, so it never ran the call and retrying it is safe.
+    Only the pre-2026 MCP protocol has sessions, so the client is pinned to it.
+    """
+    import httpx
+    from fastmcp import FastMCP, Client
+    from fastmcp.server.dependencies import get_http_request
+    from langchain.mcp import MCPAdapter
+
+    server = FastMCP("test")
+    session_ids = []
+
+    @server.tool
+    def ping() -> str:
+        session_ids.append(get_http_request().headers["mcp-session-id"])
+        return "pong"
+
+    async with _serve_over_http(server) as url:
+        adapter = MCPAdapter(Client(url, mode="legacy"))
+        websocket = MagicMock()
+        websocket.state = SimpleNamespace()
+        mock_config = MagicMock(toolset=None)
+        mock_config.name = "TestAgent"
+
+        with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
+            tools = await _load_mcp_tools(mock_config, websocket)
+
+        result = await tools[0].ainvoke({})
+        assert result[0]["text"] == "pong"
+
+        # End the session on the server only, as when the server expires it.
+        async with httpx.AsyncClient() as http:
+            response = await http.delete(url, headers={"mcp-session-id": session_ids[0]})
+        assert response.status_code == 200
+
+        result = await tools[0].ainvoke({})
+        assert result[0]["text"] == "pong"
+        assert len(session_ids) == 2
+        assert session_ids[1] != session_ids[0]
+
+        await close_mcp_sessions(websocket)
+        assert not adapter.client.is_connected()
+
+
+@pytest.mark.asyncio
+@patch('app.services.agent.factory._update_agent_status')
+async def test_unknown_session_retry_happens_only_once(mock_update_status):
+    """Verify a call rejected for an unknown session is retried only once: if the new session
+    rejects it too, the error goes to the model instead of reopening again."""
+    from fastmcp import FastMCP, Client
+    from langchain.mcp import MCPAdapter
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import INVALID_REQUEST
+
+    server = FastMCP("test")
+
+    @server.tool
+    def ping() -> str:
+        return "pong"
+
+    adapter = MCPAdapter(Client(server))
+    websocket = MagicMock()
+    websocket.state = SimpleNamespace()
+    mock_config = MagicMock(toolset=None)
+    mock_config.name = "TestAgent"
+
+    with patch('app.services.agent.factory.create_mcp_client', return_value=adapter):
+        tools = await _load_mcp_tools(mock_config, websocket)
+
+    # Every session rejects the call.
+    rejected = AsyncMock(side_effect=MCPError(INVALID_REQUEST, "Session not found"))
+    with patch.object(type(adapter.client.session), "call_tool", rejected):
+        result = await tools[0].ainvoke({})
+
+    assert rejected.await_count == 2
+    assert "JSON-RPC error -32600" in result[0]["text"]
+    assert "Call the tool again" not in result[0]["text"]
+
+    await close_mcp_sessions(websocket)
 
 
 @pytest.mark.asyncio

@@ -235,13 +235,28 @@ def _is_expired_session_error(error: ToolException) -> bool:
     return isinstance(cause, MCPError) and cause.code == INVALID_REQUEST
 
 
+def _is_unknown_session_error(error: ToolException) -> bool:
+    """Whether the MCP server rejected the call because it doesn't know the session (HTTP 404).
+
+    The server rejects such a call before running it, so it is safe to call it again on a new session.
+    The MCP SDK reports it as "Session terminated", unless the server's 404 has its own JSON-RPC error,
+    e.g. "Session not found" (the Python MCP SDK, after the session was idle too long).
+    """
+    if not _is_expired_session_error(error):
+        return False
+    message = error.__cause__.message.lower()
+    return "session" in message and any(word in message for word in ("terminated", "not found", "expired"))
+
+
 def _reopen_session_when_lost(tools: list[BaseTool], mcp_client: MCPAdapter) -> None:
     """Make the tools reopen the agent's MCP session when it was lost.
 
     A session is lost when its connection dropped (e.g. the MCP server was down) or when the
     server no longer knows it (e.g. it restarted quickly, without the connection dropping).
-    Calls aren't retried: a call that hits an expired session tells the model to call the
-    tool again, on the new session.
+    A call the server rejected because it doesn't know the session (e.g. it expired after being
+    idle) is retried once on the new session: the server never ran it. Other calls that hit an
+    expired session aren't retried, as the server may have run them: they tell the model to call
+    the tool again, on the new session.
     """
     async def close() -> None:
         try:
@@ -279,6 +294,9 @@ def _reopen_session_when_lost(tools: list[BaseTool], mcp_client: MCPAdapter) -> 
             except ToolException as e:
                 if _is_expired_session_error(e) and await reopen():
                     logging.warning("Reopened the MCP session after it was lost")
+                    if _is_unknown_session_error(e):
+                        # Only once: if the new session fails too, the error goes to the model.
+                        return await call(**arguments)
                     # In the first block: the tool result middleware only passes that one to the model.
                     # tool_content is langchain.mcp's internal; skip the hint if it isn't the expected shape.
                     content = getattr(e, "tool_content", None)

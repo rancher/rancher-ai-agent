@@ -257,11 +257,16 @@ def _reopen_session_when_lost(tools: list[BaseTool], mcp_client: MCPAdapter) -> 
             # List the tools on the new session so it has the x-mcp-header map.
             await mcp_client.client.list_tools(cache_mode="bypass")
             return True
+        # Don't keep a session without the header map: closing it makes the next call try again.
         except Exception as e:
             logging.warning(f"Could not reopen the MCP session, the MCP server may be unavailable: {e}")
-            # Don't keep a session without the header map: closing it makes the next call try again.
             await close()
             return False
+        except BaseException:
+            # Not an error but e.g. a cancellation (CancelledError, raised when the user stops the run)
+            # or shutdown: close the session too, then let it propagate.
+            await close()
+            raise
 
     def reopen_on_lost_session(call):
         async def call_tool(**arguments):

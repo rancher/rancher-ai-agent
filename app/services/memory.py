@@ -19,6 +19,10 @@ from ..constants import CONTEXT_PARAMETERS_SUFFIX
 # Store namespaces. The chat index holds one small item per chat ({"name", "createdAt"}) so
 # listing chats does not deserialize every checkpoint of every thread.
 _CHATS_NAMESPACE = "chats"
+# The user a chat was indexed for before its first checkpoint (key: chat id): {"user_id": str}.
+# The chat index is per user, so this is what keeps another user from claiming a chat whose
+# first turn failed before writing a checkpoint (see can_access_thread).
+_CHAT_OWNERS_NAMESPACE = ("chat_owners",)
 _STORE_PAGE_SIZE = 100
 
 # One-time migration of chats created before the chat index existed (upgrade from a version
@@ -327,6 +331,10 @@ class MemoryManager:
             checkpoint_tuple = await self.get_checkpointer().aget_tuple(config=config)
             if checkpoint_tuple and not self._is_empty_chat(checkpoint_tuple):
                 return
+            owner = await self.store.aget(_CHAT_OWNERS_NAMESPACE, chat_id)
+            if owner and owner.value.get("user_id") != user_id:
+                return
+            await self.store.aput(_CHAT_OWNERS_NAMESPACE, chat_id, {"user_id": user_id}, index=False)
             await self._index_chat(chat_id, user_id, _chat_metadata_from_first_message(first_message))
         except Exception as e:
             logging.warning(f"Failed to index new chat {chat_id}: {e}")
@@ -485,6 +493,7 @@ class MemoryManager:
         while items := await self.store.asearch(namespace, limit=_STORE_PAGE_SIZE):
             for item in items:
                 await self.store.adelete(namespace, item.key)
+                await self._delete_chat_owner(item.key, user_id)
 
     async def _load_token_usage(self, user_id: str, chat_id: str) -> list[tuple[str, dict]]:
         """Read the token usage recorded in the threads of a user's chat.
@@ -601,7 +610,8 @@ class MemoryManager:
         Check whether a user may read or write a thread.
 
         A thread that does not exist yet can be used by anyone, as it will be created for
-        that user. An existing thread can only be used by the user that owns its latest
+        that user, unless another user's chat was indexed under it before its first turn
+        failed (see ``index_new_chat``). An existing thread can only be used by the user that owns its latest
         checkpoint; one without an owner is refused.
 
         Args:
@@ -616,9 +626,15 @@ class MemoryManager:
         config = RunnableConfig(configurable={"thread_id": thread_id})
         checkpoint_tuple = await self.get_checkpointer().aget_tuple(config=config)
         if not checkpoint_tuple:
-            return True
+            owner = await self.store.aget(_CHAT_OWNERS_NAMESPACE, thread_id)
+            return not owner or owner.value.get("user_id") == user_id
 
         return checkpoint_tuple.metadata.get("user_id") == user_id
+
+    async def _delete_chat_owner(self, chat_id: str, user_id: str) -> None:
+        owner = await self.store.aget(_CHAT_OWNERS_NAMESPACE, chat_id)
+        if owner and owner.value.get("user_id") == user_id:
+            await self.store.adelete(_CHAT_OWNERS_NAMESPACE, chat_id)
 
     async def update_chat(self, chat_id: str, user_id: str, chat_data: dict) -> dict | None:
         """
@@ -667,6 +683,7 @@ class MemoryManager:
         # Outside the ownership check: a chat indexed before its first turn may have no
         # checkpoint (the turn failed), and the user's namespace only holds their own chats.
         await self.store.adelete(_chats_namespace(user_id), chat_id)
+        await self._delete_chat_owner(chat_id, user_id)
 
     async def fetch_messages(self, chat_id: str, user_id: str, filters: dict = {}) -> list:
         """

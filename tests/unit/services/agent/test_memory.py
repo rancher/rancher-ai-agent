@@ -322,6 +322,34 @@ async def test_delete_chat_removes_an_indexed_chat_without_checkpoints():
 
 
 @pytest.mark.asyncio
+async def test_chat_without_checkpoints_cannot_be_claimed_by_another_user():
+    """A chat indexed before a first turn that failed has no checkpoint, but still belongs to its user."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+    await manager.index_new_chat("chat1", "owner", _first_message())
+
+    assert await manager.can_access_thread("chat1", "owner") is True
+    assert await manager.can_access_thread("chat1", "intruder") is False
+    await manager.index_new_chat("chat1", "intruder", _first_message())
+    assert await manager.fetch_chats("intruder") == []
+
+
+@pytest.mark.asyncio
+async def test_deleted_chat_without_checkpoints_can_be_reused():
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+    await manager.index_new_chat("chat1", "owner", _first_message())
+
+    await manager.delete_chat("chat1", "intruder")
+    assert await manager.can_access_thread("chat1", "intruder") is False
+
+    await manager.delete_chat("chat1", "owner")
+    assert await manager.can_access_thread("chat1", "intruder") is True
+
+
+@pytest.mark.asyncio
 async def test_prune_threads_is_a_noop_in_memory():
     manager = await _manager_with_owned_chat("chat1", "owner")
     manager.checkpointer.aprune = AsyncMock()

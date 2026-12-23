@@ -213,6 +213,9 @@ async def _serve_websocket(websocket: WebSocket, thread_id: str, user_id: str, l
         finally:
             if message_opened and websocket.client_state == WebSocketState.CONNECTED:
                 await websocket.send_text("</message>")
+            if ws_request is not None:
+                agent_names = agent.child_agents.keys() if isinstance(agent, SupervisorGraph) else ()
+                await websocket.app.memory_manager.after_turn(thread_id, user_id, agent_names)
 
 async def _handle_single_agent_oauth(
     llm: BaseLanguageModel,

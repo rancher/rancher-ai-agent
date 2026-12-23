@@ -339,11 +339,63 @@ def test_legacy_chats_are_indexed_on_first_listing(client, chats):
     assert _run(client, _query, "SELECT count(*) FROM store WHERE prefix = %s", (f"chats.{user}",)) == [
         (len(chats[user]),)
     ]
-    assert _run(client, _query, "SELECT count(*) FROM store WHERE prefix = 'chats_indexed' AND key = %s", (user,)) == [
-        (1,)
-    ]
     # The migration also prunes the user's threads.
-    assert _run(client, _query, "SELECT count(*) FROM checkpoints WHERE thread_id = %s", (unpruned_chat_id,)) == [(1,)]
+    assert _migration_marker(client, user) == {"indexed": True, "pending_prune": [], "prune_attempts": 1}
+    assert _checkpoint_count(client, unpruned_chat_id) == 1
+
+
+def test_failed_legacy_pruning_is_retried_on_the_next_listing(client, chats, module_monkeypatch):
+    """A thread the migration could not prune stays pending and is pruned by a later listing, without a rescan."""
+    user = USERS[1]
+    manager = app.memory_manager
+    checkpointer = manager.get_checkpointer()
+    chat_id = next(iter(chats[user]))
+
+    async def simulate_upgrade():
+        async with manager.db_pool.connection() as conn:
+            await conn.execute("DELETE FROM store WHERE prefix IN (%s, 'chats_indexed')", (f"chats.{user}",))
+        config = {"configurable": {"thread_id": chat_id, "checkpoint_ns": ""}}
+        latest = await checkpointer.aget_tuple(config)
+        await checkpointer.aput(latest.config, {**latest.checkpoint, "id": str(uuid6())}, latest.metadata, {})
+
+    _run(client, simulate_upgrade)
+    real_aprune = checkpointer.aprune
+
+    async def aprune_failing_for_chat(thread_ids, strategy):
+        if thread_ids == [chat_id]:
+            raise RuntimeError("could not serialize access due to concurrent update")
+        return await real_aprune(thread_ids, strategy=strategy)
+
+    manager.has_legacy_chats = True
+    try:
+        with module_monkeypatch.context() as patch:
+            patch.setattr(checkpointer, "aprune", aprune_failing_for_chat)
+            first = _list_chats(client, user)
+        assert _migration_marker(client, user)["pending_prune"] == [chat_id]
+        assert _checkpoint_count(client, chat_id) == 2
+
+        scans = []
+        real_alist = checkpointer.alist
+        with module_monkeypatch.context() as patch:
+            patch.setattr(checkpointer, "alist", lambda *a, **kw: scans.append(kw) or real_alist(*a, **kw))
+            second = _list_chats(client, user)
+    finally:
+        manager.has_legacy_chats = False
+
+    assert {c["id"] for c in first} == {c["id"] for c in second} == set(chats[user])
+    assert scans == []
+    assert _migration_marker(client, user) == {"indexed": True, "pending_prune": [], "prune_attempts": 2}
+    assert _checkpoint_count(client, chat_id) == 1
+
+
+def _migration_marker(client: TestClient, user: str) -> dict:
+    rows = _run(client, _query, "SELECT value FROM store WHERE prefix = 'chats_indexed' AND key = %s", (user,))
+    assert len(rows) == 1
+    return rows[0][0]
+
+
+def _checkpoint_count(client: TestClient, thread_id: str) -> int:
+    return _run(client, _query, "SELECT count(*) FROM checkpoints WHERE thread_id = %s", (thread_id,))[0][0]
 
 
 def test_delete_all_chats_only_affects_the_user(client, chats):

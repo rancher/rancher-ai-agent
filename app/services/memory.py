@@ -29,8 +29,11 @@ _STORE_PAGE_SIZE = 100
 # Records whether this installation predates the chat index: {"legacy_chats": bool}.
 _CHAT_INDEX_INSTALL_NAMESPACE = ("chats_index",)
 _CHAT_INDEX_INSTALL_KEY = "install"
-# Users whose pre-upgrade chats have already been migrated (key: user id).
+# Users whose pre-upgrade chats have already been migrated (key: user id):
+# {"indexed": True, "pending_prune": [thread ids not pruned yet], "prune_attempts": int}.
 _CHATS_INDEXED_NAMESPACE = ("chats_indexed",)
+# How many times the migration tries to prune a user's pre-upgrade threads before giving up.
+_LEGACY_PRUNE_MAX_ATTEMPTS = 3
 
 class StorageType(str, Enum):
     """Enum for different types of memory storage."""
@@ -276,7 +279,7 @@ class MemoryManager:
             index=False,
         )
 
-    async def prune_threads(self, thread_ids: list[str]) -> None:
+    async def prune_threads(self, thread_ids: list[str]) -> list[str]:
         """
         Keep only the latest checkpoint of each thread (with its pending writes), deleting the older ones.
 
@@ -284,15 +287,24 @@ class MemoryManager:
         thread can still be resumed and its history read; only time travel to older
         checkpoints is lost, which the agent does not use. Only the Postgres checkpointer
         supports pruning; with the in-memory one this is a no-op.
+
+        Each thread is pruned on its own, so a failure (e.g. a concurrent prune of the same
+        thread) does not stop the others. Failures are logged, never raised: pruning is
+        housekeeping and must not break the chat.
+
+        Returns:
+            The threads that could not be pruned.
         """
-        if self.storage_type != StorageType.POSTGRES or not thread_ids:
-            return
-        try:
-            await self.get_checkpointer().aprune(thread_ids, strategy="keep_latest")
-        except Exception as e:
-            # Pruning is housekeeping: a failure (e.g. a concurrent prune of the same thread)
-            # must not break the chat, and the next turn prunes again.
-            logging.warning(f"Failed to prune checkpoints of threads {thread_ids}: {e}")
+        if self.storage_type != StorageType.POSTGRES:
+            return []
+        failed = []
+        for thread_id in thread_ids:
+            try:
+                await self.get_checkpointer().aprune([thread_id], strategy="keep_latest")
+            except Exception as e:
+                logging.warning(f"Failed to prune checkpoints of thread {thread_id}: {e}")
+                failed.append(thread_id)
+        return failed
 
     async def index_new_chat(self, chat_id: str, user_id: str, first_message: BaseMessage) -> None:
         """
@@ -352,8 +364,13 @@ class MemoryManager:
         # their chats created before the chat index existed are indexed (and their threads
         # pruned). That first listing is as slow as before the upgrade; every later one only
         # reads the index. On a new installation has_legacy_chats is False and this never runs.
-        if self.has_legacy_chats and not await self.store.aget(_CHATS_INDEXED_NAMESPACE, user_id):
-            await self._index_legacy_chats(user_id)
+        if self.has_legacy_chats:
+            marker = await self.store.aget(_CHATS_INDEXED_NAMESPACE, user_id)
+            if not marker:
+                await self._index_legacy_chats(user_id)
+            elif marker.value.get("pending_prune"):
+                # A previous migration could not prune some threads: retry only those.
+                await self._prune_legacy_threads(user_id, marker.value["pending_prune"], marker.value.get("prune_attempts", 0))
 
         rows = []
         offset = 0
@@ -367,7 +384,7 @@ class MemoryManager:
     async def _index_legacy_chats(self, user_id: str) -> None:
         """
         Upgrade migration: index the user's pre-upgrade chats from their checkpoints and prune
-        all of the user's threads. Runs at most once per user (see ``fetch_chats``).
+        all of the user's threads. The scan runs at most once per user (see ``fetch_chats``).
         """
         thread_ids: set[str] = set()
         for row in await self._scan_chats(user_id, thread_ids):
@@ -375,9 +392,36 @@ class MemoryManager:
             if await self.store.aget(_chats_namespace(user_id), row["id"]):
                 continue
             await self._index_chat(row["id"], user_id, {"name": row["name"], "created_at": row["createdAt"]})
-        await self.store.aput(_CHATS_INDEXED_NAMESPACE, user_id, {"indexed": True}, index=False)
 
-        await self.prune_threads(sorted(thread_ids))
+        await self._prune_legacy_threads(user_id, sorted(thread_ids), attempts=0)
+
+    async def _prune_legacy_threads(self, user_id: str, thread_ids: list[str], attempts: int) -> None:
+        """
+        Prune the user's pre-upgrade threads and record the ones still to prune in the migration marker.
+
+        The marker is written before pruning, with every thread pending, so the user is never
+        scanned again even if pruning is interrupted: the chats are already indexed and the
+        next listing only retries the pending threads. After ``_LEGACY_PRUNE_MAX_ATTEMPTS``
+        attempts the remaining threads are given up on, so a thread that can never be pruned
+        does not cost every listing a retry.
+        """
+        await self._write_migration_marker(user_id, thread_ids, attempts)
+        failed = await self.prune_threads(thread_ids)
+        attempts += 1
+        if failed and attempts >= _LEGACY_PRUNE_MAX_ATTEMPTS:
+            logging.warning(
+                f"Giving up pruning {len(failed)} pre-upgrade thread(s) of user {user_id} after {attempts} attempts."
+            )
+            failed = []
+        await self._write_migration_marker(user_id, failed, attempts)
+
+    async def _write_migration_marker(self, user_id: str, pending_prune: list[str], attempts: int) -> None:
+        await self.store.aput(
+            _CHATS_INDEXED_NAMESPACE,
+            user_id,
+            {"indexed": True, "pending_prune": pending_prune, "prune_attempts": attempts},
+            index=False,
+        )
 
     async def _scan_chats(self, user_id: str, thread_ids: set[str]) -> list:
         """

@@ -1,5 +1,7 @@
+import asyncio
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 from app.services.memory import MemoryManager
 
 @pytest.mark.asyncio
@@ -221,9 +223,9 @@ async def test_after_turn_indexes_chat_and_prunes_its_threads():
     await manager.after_turn("chat1", "owner", ["k8s"])
 
     assert (await manager.store.aget(("chats", "owner"), "chat1")).value["name"] == "original"
-    manager.checkpointer.aprune.assert_awaited_once_with(
-        ["chat1", "chat1::child::k8s", "chat1::planner::k8s"], strategy="keep_latest",
-    )
+    assert manager.checkpointer.aprune.await_args_list == [
+        call([thread], strategy="keep_latest") for thread in ["chat1", "chat1::child::k8s", "chat1::planner::k8s"]
+    ]
 
 
 @pytest.mark.asyncio
@@ -349,7 +351,102 @@ async def test_legacy_indexing_prunes_all_user_threads():
 
     await manager.fetch_chats("owner")
 
-    manager.checkpointer.aprune.assert_awaited_once_with(["chat1", "chat1::usage::k"], strategy="keep_latest")
+    assert manager.checkpointer.aprune.await_args_list == [
+        call(["chat1"], strategy="keep_latest"), call(["chat1::usage::k"], strategy="keep_latest"),
+    ]
+
+
+def _failing_prune(*failing_threads):
+    """An aprune mock failing for ``failing_threads``, recording every thread it is called with."""
+    async def aprune(thread_ids, strategy):
+        if thread_ids[0] in failing_threads:
+            raise RuntimeError("serialization failure")
+    return AsyncMock(side_effect=aprune)
+
+
+async def _legacy_manager_on_postgres():
+    from app.services.memory import StorageType
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    await manager.record_chat_usage("chat1", "owner", {"k": {"input_tokens": 1}})
+    manager.storage_type = StorageType.POSTGRES
+    return manager
+
+
+async def _migration_marker(manager, user_id="owner"):
+    from app.services import memory
+    return (await manager.store.aget(memory._CHATS_INDEXED_NAMESPACE, user_id)).value
+
+
+@pytest.mark.asyncio
+async def test_prune_threads_continues_after_a_failure_and_returns_the_failed_threads():
+    from app.services.memory import StorageType
+    manager = MemoryManager()
+    manager.storage_type = StorageType.POSTGRES
+    manager.checkpointer = MagicMock()
+    manager.checkpointer.aprune = _failing_prune("b")
+
+    assert await manager.prune_threads(["a", "b", "c"]) == ["b"]
+    assert [c.args[0] for c in manager.checkpointer.aprune.await_args_list] == [["a"], ["b"], ["c"]]
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_records_no_pending_threads_when_pruning_succeeds():
+    manager = await _legacy_manager_on_postgres()
+    manager.checkpointer.aprune = _failing_prune()
+
+    await manager.fetch_chats("owner")
+
+    assert await _migration_marker(manager) == {"indexed": True, "pending_prune": [], "prune_attempts": 1}
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_retries_only_failed_threads_without_rescanning():
+    manager = await _legacy_manager_on_postgres()
+    manager.checkpointer.aprune = _failing_prune("chat1::usage::k")
+    alist_calls = _counting_alist(manager)
+
+    await manager.fetch_chats("owner")
+    assert (await _migration_marker(manager))["pending_prune"] == ["chat1::usage::k"]
+
+    manager.checkpointer.aprune = _failing_prune()
+    chats = await manager.fetch_chats("owner")
+
+    assert [c["id"] for c in chats] == ["chat1"]
+    manager.checkpointer.aprune.assert_awaited_once_with(["chat1::usage::k"], strategy="keep_latest")
+    assert await _migration_marker(manager) == {"indexed": True, "pending_prune": [], "prune_attempts": 2}
+    # Only the first listing scanned the checkpoints.
+    assert alist_calls == [{"user_id": "owner"}]
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_gives_up_pruning_after_max_attempts():
+    from app.services import memory
+    manager = await _legacy_manager_on_postgres()
+    manager.checkpointer.aprune = _failing_prune("chat1::usage::k")
+
+    for _ in range(memory._LEGACY_PRUNE_MAX_ATTEMPTS + 2):
+        await manager.fetch_chats("owner")
+
+    tried = [c.args[0] for c in manager.checkpointer.aprune.await_args_list]
+    assert tried.count(["chat1::usage::k"]) == memory._LEGACY_PRUNE_MAX_ATTEMPTS
+    assert (await _migration_marker(manager))["pending_prune"] == []
+
+
+@pytest.mark.asyncio
+async def test_interrupted_legacy_migration_is_not_rescanned():
+    """The marker is written before pruning, so an interrupted prune only leaves threads pending."""
+    manager = await _legacy_manager_on_postgres()
+    manager.checkpointer.aprune = AsyncMock(side_effect=asyncio.CancelledError())
+    alist_calls = _counting_alist(manager)
+
+    with pytest.raises(asyncio.CancelledError):
+        await manager.fetch_chats("owner")
+    assert (await _migration_marker(manager))["pending_prune"] == ["chat1", "chat1::usage::k"]
+
+    manager.checkpointer.aprune = _failing_prune()
+    assert [c["id"] for c in await manager.fetch_chats("owner")] == ["chat1"]
+    assert alist_calls == [{"user_id": "owner"}]
+    assert (await _migration_marker(manager))["pending_prune"] == []
 
 @pytest.mark.asyncio
 async def test_fetch_messages_returns_nothing_for_another_users_chat():

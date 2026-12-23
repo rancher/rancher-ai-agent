@@ -237,6 +237,88 @@ async def test_after_turn_does_not_index_empty_chat():
     assert await manager.store.aget(("chats", "owner"), "chat1") is None
 
 
+def _first_message(user_input="first question", created_at="2026-01-01T00:00:00", labels=None):
+    from langchain_core.messages import HumanMessage
+    return HumanMessage(content=user_input, additional_kwargs={
+        "created_at": created_at,
+        "request_metadata": {"user_input": user_input, "labels": labels or {}},
+    })
+
+
+@pytest.mark.asyncio
+async def test_index_new_chat_indexes_it_from_its_first_message():
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+
+    await manager.index_new_chat("chat1", "owner", _first_message())
+
+    assert await manager.fetch_chat("chat1", "owner") == {
+        "id": "chat1", "userId": "owner", "name": "first question", "createdAt": "2026-01-01T00:00:00",
+    }
+
+
+@pytest.mark.asyncio
+async def test_index_new_chat_uses_the_summary_label_as_name():
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+
+    await manager.index_new_chat("chat1", "owner", _first_message(labels={"summary": "<b>Summary</b>"}))
+
+    assert (await manager.fetch_chat("chat1", "owner"))["name"] == "Summary"
+
+
+@pytest.mark.asyncio
+async def test_index_new_chat_keeps_an_indexed_chat():
+    """A later turn of an indexed (here renamed) chat does not overwrite its entry."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+    await manager.index_new_chat("chat1", "owner", _first_message())
+    await manager.update_chat("chat1", "owner", {"name": "renamed"})
+
+    await manager.index_new_chat("chat1", "owner", _first_message("second question", "2026-02-02T00:00:00"))
+
+    chat = await manager.fetch_chat("chat1", "owner")
+    assert (chat["name"], chat["createdAt"]) == ("renamed", "2026-01-01T00:00:00")
+
+
+@pytest.mark.asyncio
+async def test_index_new_chat_skips_a_chat_with_messages():
+    """A chat from before the chat index is indexed from its checkpoint, not from the current message."""
+    manager = await _manager_with_owned_chat("chat1", "owner")
+
+    await manager.index_new_chat("chat1", "owner", _first_message("a later question"))
+
+    assert await manager.store.aget(("chats", "owner"), "chat1") is None
+    assert (await manager.fetch_chat("chat1", "owner"))["name"] == "original"
+
+
+@pytest.mark.asyncio
+async def test_index_new_chat_failure_does_not_raise():
+    manager = MemoryManager()
+    manager.checkpointer = MagicMock()
+    manager.checkpointer.aget_tuple = AsyncMock(side_effect=RuntimeError("db down"))
+
+    await manager.index_new_chat("chat1", "owner", _first_message())
+
+    assert await manager.store.aget(("chats", "owner"), "chat1") is None
+
+
+@pytest.mark.asyncio
+async def test_delete_chat_removes_an_indexed_chat_without_checkpoints():
+    """A chat indexed before a first turn that failed has no checkpoint, but can still be deleted."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+    await manager.index_new_chat("chat1", "owner", _first_message())
+
+    await manager.delete_chat("chat1", "owner")
+
+    assert await manager.fetch_chats("owner") == []
+
+
 @pytest.mark.asyncio
 async def test_prune_threads_is_a_noop_in_memory():
     manager = await _manager_with_owned_chat("chat1", "owner")

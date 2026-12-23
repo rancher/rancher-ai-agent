@@ -10,6 +10,7 @@ from langgraph.checkpoint.base import CheckpointMetadata, CheckpointTuple, empty
 from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 from langgraph.store.postgres.aio import AsyncPostgresStore
+from langchain_core.messages import BaseMessage
 from langchain_core.runnables.config import RunnableConfig
 
 from ..services.agent.loader import DEFAULT_AGENT_NAME
@@ -106,6 +107,21 @@ def chat_thread_ids(chat_id: str, agent_names) -> list[str]:
     for name in agent_names:
         thread_ids += [f"{chat_id}{separator}{name}" for separator in _CHILD_THREAD_SEPARATORS]
     return thread_ids
+
+def _chat_metadata_from_first_message(message: BaseMessage, name: str = "") -> dict:
+    """The chat's name and creation date, taken from its first message unless ``name`` is given."""
+    additional_kwargs = message.additional_kwargs or {}
+    if not name:
+        request_metadata = additional_kwargs.get("request_metadata", {})
+        summary_label = request_metadata.get("labels", {}).get("summary", "")
+        if summary_label:
+            # Use summary label as chat name if available, sanitizing it by removing any HTML tags
+            name = re.sub(r'<[^>]+>', '', summary_label)
+        else:
+            # Use content of first User message as default chat name
+            name = request_metadata.get("user_input", "") or "Untitled Chat"
+    return {"name": name, "created_at": additional_kwargs.get("created_at")}
+
 
 class MemoryManager:
     """
@@ -236,38 +252,12 @@ class MemoryManager:
         """
         Extract chat metadata from a checkpoint tuple.
         """
-        metadata = checkpointTuple.metadata
-        channel_values = checkpointTuple.checkpoint.get("channel_values", {})
-
-        name = metadata.get("chat_name", "")
-        created_at = None
-        
-        messages = channel_values.get("messages_history", [])
-        if messages and len(messages) > 0:
-            # First message is used for chat metadata
-            message = messages[0]
-
-            additional_kwargs = message.additional_kwargs
-            created_at = additional_kwargs.get("created_at") if additional_kwargs else None
-
-            if not name:
-                request_metadata = message.additional_kwargs.get("request_metadata", {})
-
-                user_input = request_metadata.get("user_input", "")
-                labels = request_metadata.get("labels", {})
-
-                summary_label = labels.get("summary", "")
-                if summary_label:
-                    # Use summary label as chat name if available, sanitizing it by removing any HTML tags
-                    name = re.sub(r'<[^>]+>', '', summary_label)
-                else:
-                    # Use content of first User message as default chat name
-                    name = user_input if user_input else "Untitled Chat"
-
-        return {
-            "name": name,
-            "created_at": created_at
-        }
+        name = checkpointTuple.metadata.get("chat_name", "")
+        messages = checkpointTuple.checkpoint.get("channel_values", {}).get("messages_history", [])
+        if not messages:
+            return {"name": name, "created_at": None}
+        # First message is used for chat metadata
+        return _chat_metadata_from_first_message(messages[0], name)
 
     @staticmethod
     def _chat_row(chat_id: str, user_id: str, value: dict) -> dict:
@@ -303,6 +293,31 @@ class MemoryManager:
             # Pruning is housekeeping: a failure (e.g. a concurrent prune of the same thread)
             # must not break the chat, and the next turn prunes again.
             logging.warning(f"Failed to prune checkpoints of threads {thread_ids}: {e}")
+
+    async def index_new_chat(self, chat_id: str, user_id: str, first_message: BaseMessage) -> None:
+        """
+        Index a chat before its first turn runs, from the message that starts it.
+
+        Indexing up front means a chat whose post-turn housekeeping fails or is interrupted
+        (see ``after_turn``) is still listed. A chat that is already indexed, or that already
+        has messages (one from before the chat index, indexed from its checkpoint instead),
+        is left as is. A failure is only logged: ``after_turn`` indexes the chat too.
+
+        Args:
+            chat_id: The ID of the chat thread.
+            user_id: The ID of the user.
+            first_message: The user message of the turn about to run.
+        """
+        try:
+            if await self.store.aget(_chats_namespace(user_id), chat_id):
+                return
+            config = RunnableConfig(configurable={"thread_id": chat_id})
+            checkpoint_tuple = await self.get_checkpointer().aget_tuple(config=config)
+            if checkpoint_tuple and not self._is_empty_chat(checkpoint_tuple):
+                return
+            await self._index_chat(chat_id, user_id, _chat_metadata_from_first_message(first_message))
+        except Exception as e:
+            logging.warning(f"Failed to index new chat {chat_id}: {e}")
 
     async def after_turn(self, chat_id: str, user_id: str, agent_names=()) -> None:
         """
@@ -605,7 +620,9 @@ class MemoryManager:
                 await self.get_checkpointer().adelete_thread(thread_id)
                 logging.debug(f"Deleted thread: {thread_id}, user_id: {user_id}")
 
-            await self.store.adelete(_chats_namespace(user_id), chat_id)
+        # Outside the ownership check: a chat indexed before its first turn may have no
+        # checkpoint (the turn failed), and the user's namespace only holds their own chats.
+        await self.store.adelete(_chats_namespace(user_id), chat_id)
 
     async def fetch_messages(self, chat_id: str, user_id: str, filters: dict = {}) -> list:
         """

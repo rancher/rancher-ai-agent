@@ -336,6 +336,23 @@ async def test_chat_without_checkpoints_cannot_be_claimed_by_another_user():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("separator", ["::child::", "::planner::", "::usage::"])
+async def test_descendant_threads_require_access_to_their_chat(separator):
+    """Another user cannot create a descendant thread the chat's owner has not used yet."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+    await manager.index_new_chat("chat1", "owner", _first_message())
+    owned = await _manager_with_owned_chat("chat2", "owner")
+    manager.checkpointer = owned.checkpointer
+
+    for chat_id in ("chat1", "chat2"):
+        thread_id = f"{chat_id}{separator}agent"
+        assert await manager.can_access_thread(thread_id, "owner") is True
+        assert await manager.can_access_thread(thread_id, "intruder") is False
+
+
+@pytest.mark.asyncio
 async def test_deleted_chat_without_checkpoints_can_be_reused():
     from langgraph.checkpoint.memory import InMemorySaver
     manager = MemoryManager()

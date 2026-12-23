@@ -611,7 +611,8 @@ class MemoryManager:
 
         A thread that does not exist yet can be used by anyone, as it will be created for
         that user, unless another user's chat was indexed under it before its first turn
-        failed (see ``index_new_chat``). An existing thread can only be used by the user that owns its latest
+        failed (see ``index_new_chat``). A descendant thread (child agent, planner or usage)
+        also requires access to its chat. An existing thread can only be used by the user that owns its latest
         checkpoint; one without an owner is refused.
 
         Args:
@@ -621,6 +622,12 @@ class MemoryManager:
             True if the user may use the thread, False otherwise.
         """
         if not user_id:
+            return False
+
+        # A child-agent, planner or usage thread belongs to its chat: without this, another
+        # user could create one the chat's owner has not used yet.
+        chat_id = _split_thread_id(thread_id)[0]
+        if chat_id != thread_id and not await self.can_access_thread(chat_id, user_id):
             return False
 
         config = RunnableConfig(configurable={"thread_id": thread_id})

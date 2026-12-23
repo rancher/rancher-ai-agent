@@ -1,5 +1,7 @@
+import asyncio
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 from app.services.memory import MemoryManager
 
 @pytest.mark.asyncio
@@ -22,6 +24,7 @@ async def test_fetch_chats_returns_non_empty_chats():
     manager = MemoryManager()
     manager.checkpointer = mock_checkpointer
     manager._is_empty_chat = MagicMock(side_effect=lambda tup: tup is empty_tuple)
+    manager.has_legacy_chats = True
     manager._get_chat_metadata = MagicMock(return_value={"name": "Test Chat", "created_at": "2024-01-01T00:00:00Z"})
     chats = await manager.fetch_chats("user1", {})
     assert len(chats) == 1
@@ -94,17 +97,18 @@ async def _manager_with_owned_chat(chat_id: str, user_id: str) -> MemoryManager:
     from langgraph.checkpoint.memory import InMemorySaver
     manager = MemoryManager()
     manager.checkpointer = InMemorySaver()
+    # A chat created before the chat index existed, on an upgraded installation.
+    manager.has_legacy_chats = True
     checkpoint = empty_checkpoint()
-    checkpoint["channel_values"] = {"messages_history": [
-        HumanMessage(content="private question", additional_kwargs={"request_metadata": {}}),
-    ]}
+    message = HumanMessage(content="private question", additional_kwargs={"request_metadata": {}})
+    checkpoint["channel_values"] = {"messages": [message], "messages_history": [message]}
     version = manager.checkpointer.get_next_version(None, None)
-    checkpoint["channel_versions"] = {"messages_history": version}
+    checkpoint["channel_versions"] = {"messages": version, "messages_history": version}
     await manager.checkpointer.aput(
         config={"configurable": {"thread_id": chat_id, "checkpoint_ns": ""}},
         checkpoint=checkpoint,
         metadata={"user_id": user_id, "chat_name": "original", "source": "update", "step": 0, "parents": {}},
-        new_versions={"messages_history": version},
+        new_versions={"messages": version, "messages_history": version},
     )
     return manager
 
@@ -122,10 +126,372 @@ async def test_update_chat_ignores_another_users_chat():
 async def test_update_chat_renames_own_chat():
     manager = await _manager_with_owned_chat("chat1", "owner")
 
+    chat = await manager.update_chat("chat1", "owner", {"name": "renamed"})
+
+    assert chat["name"] == "renamed"
+    assert (await manager.fetch_chat("chat1", "owner"))["name"] == "renamed"
+    assert [c["name"] for c in await manager.fetch_chats("owner")] == ["renamed"]
+    # The rename lives in the chat index; no new checkpoint is written for it.
+    assert len([c async for c in manager.checkpointer.alist({"configurable": {"thread_id": "chat1"}})]) == 1
+
+
+def _counting_alist(manager: MemoryManager) -> list:
+    """Wrap the checkpointer's alist to record each call's filter."""
+    calls = []
+    original = manager.checkpointer.alist
+
+    def alist(*args, **kwargs):
+        calls.append(kwargs.get("filter"))
+        return original(*args, **kwargs)
+
+    manager.checkpointer.alist = alist
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_fetch_chats_indexes_legacy_chats_once():
+    """Chats created before the chat index are indexed on the first listing; later listings read the index only."""
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    alist_calls = _counting_alist(manager)
+
+    first = await manager.fetch_chats("owner")
+    second = await manager.fetch_chats("owner")
+
+    assert first == second == [{"id": "chat1", "userId": "owner", "name": "original", "createdAt": None}]
+    assert alist_calls == [{"user_id": "owner"}]
+
+
+@pytest.mark.asyncio
+async def test_fetch_chats_does_not_list_other_users_chats():
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    await manager.fetch_chats("owner")
+
+    assert await manager.fetch_chats("intruder") == []
+    assert await manager.fetch_chat("chat1", "intruder") is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_chats_pages_through_the_index():
+    from app.services import memory
+    manager = MemoryManager()
+    manager.checkpointer = MagicMock()
+    await manager.store.aput(memory._CHATS_INDEXED_NAMESPACE, "u1", {"indexed": True})
+    for i in range(memory._STORE_PAGE_SIZE + 5):
+        await manager._index_chat(f"chat{i}", "u1", {"name": f"n{i}"})
+
+    chats = await manager.fetch_chats("u1")
+
+    assert len({c["id"] for c in chats}) == memory._STORE_PAGE_SIZE + 5
+
+
+@pytest.mark.asyncio
+async def test_chat_index_accepts_user_ids_with_periods():
+    manager = await _manager_with_owned_chat("chat1", "user.with.dots")
+
+    assert [c["id"] for c in await manager.fetch_chats("user.with.dots")] == ["chat1"]
+    assert await manager.fetch_chats("user%2Ewith%2Edots") == []
+
+
+@pytest.mark.asyncio
+async def test_delete_chat_removes_it_from_the_index():
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    assert len(await manager.fetch_chats("owner")) == 1
+
+    await manager.delete_chat("chat1", "owner")
+
+    assert await manager.fetch_chats("owner") == []
+    assert await manager.fetch_chat("chat1", "owner") is None
+
+
+@pytest.mark.asyncio
+async def test_delete_chats_empties_the_index():
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    assert len(await manager.fetch_chats("owner")) == 1
+
+    await manager.delete_chats("owner")
+
+    assert await manager.fetch_chats("owner") == []
+
+
+@pytest.mark.asyncio
+async def test_after_turn_indexes_chat_and_prunes_its_threads():
+    from app.services.memory import StorageType
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    manager.storage_type = StorageType.POSTGRES
+    manager.checkpointer.aprune = AsyncMock()
+
+    await manager.after_turn("chat1", "owner", ["k8s"])
+
+    assert (await manager.store.aget(("chats", "owner"), "chat1")).value["name"] == "original"
+    assert manager.checkpointer.aprune.await_args_list == [
+        call([thread], strategy="keep_latest") for thread in ["chat1", "chat1::child::k8s", "chat1::planner::k8s"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_after_turn_does_not_index_empty_chat():
+    manager = MemoryManager()
+    manager.checkpointer = MagicMock()
+    manager.checkpointer.aget_tuple = AsyncMock(return_value=None)
+
+    await manager.after_turn("chat1", "owner")
+
+    assert await manager.store.aget(("chats", "owner"), "chat1") is None
+
+
+def _first_message(user_input="first question", created_at="2026-01-01T00:00:00", labels=None):
+    from langchain_core.messages import HumanMessage
+    return HumanMessage(content=user_input, additional_kwargs={
+        "created_at": created_at,
+        "request_metadata": {"user_input": user_input, "labels": labels or {}},
+    })
+
+
+@pytest.mark.asyncio
+async def test_index_new_chat_indexes_it_from_its_first_message():
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+
+    await manager.index_new_chat("chat1", "owner", _first_message())
+
+    assert await manager.fetch_chat("chat1", "owner") == {
+        "id": "chat1", "userId": "owner", "name": "first question", "createdAt": "2026-01-01T00:00:00",
+    }
+
+
+@pytest.mark.asyncio
+async def test_index_new_chat_uses_the_summary_label_as_name():
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+
+    await manager.index_new_chat("chat1", "owner", _first_message(labels={"summary": "<b>Summary</b>"}))
+
+    assert (await manager.fetch_chat("chat1", "owner"))["name"] == "Summary"
+
+
+@pytest.mark.asyncio
+async def test_index_new_chat_keeps_an_indexed_chat():
+    """A later turn of an indexed (here renamed) chat does not overwrite its entry."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+    await manager.index_new_chat("chat1", "owner", _first_message())
     await manager.update_chat("chat1", "owner", {"name": "renamed"})
 
-    checkpoint_tuple = await manager.checkpointer.aget_tuple({"configurable": {"thread_id": "chat1"}})
-    assert checkpoint_tuple.metadata["chat_name"] == "renamed"
+    await manager.index_new_chat("chat1", "owner", _first_message("second question", "2026-02-02T00:00:00"))
+
+    chat = await manager.fetch_chat("chat1", "owner")
+    assert (chat["name"], chat["createdAt"]) == ("renamed", "2026-01-01T00:00:00")
+
+
+@pytest.mark.asyncio
+async def test_index_new_chat_skips_a_chat_with_messages():
+    """A chat from before the chat index is indexed from its checkpoint, not from the current message."""
+    manager = await _manager_with_owned_chat("chat1", "owner")
+
+    await manager.index_new_chat("chat1", "owner", _first_message("a later question"))
+
+    assert await manager.store.aget(("chats", "owner"), "chat1") is None
+    assert (await manager.fetch_chat("chat1", "owner"))["name"] == "original"
+
+
+@pytest.mark.asyncio
+async def test_index_new_chat_failure_does_not_raise():
+    manager = MemoryManager()
+    manager.checkpointer = MagicMock()
+    manager.checkpointer.aget_tuple = AsyncMock(side_effect=RuntimeError("db down"))
+
+    await manager.index_new_chat("chat1", "owner", _first_message())
+
+    assert await manager.store.aget(("chats", "owner"), "chat1") is None
+
+
+@pytest.mark.asyncio
+async def test_delete_chat_removes_an_indexed_chat_without_checkpoints():
+    """A chat indexed before a first turn that failed has no checkpoint, but can still be deleted."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+    await manager.index_new_chat("chat1", "owner", _first_message())
+
+    await manager.delete_chat("chat1", "owner")
+
+    assert await manager.fetch_chats("owner") == []
+
+
+@pytest.mark.asyncio
+async def test_chat_without_checkpoints_cannot_be_claimed_by_another_user():
+    """A chat indexed before a first turn that failed has no checkpoint, but still belongs to its user."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+    await manager.index_new_chat("chat1", "owner", _first_message())
+
+    assert await manager.can_access_thread("chat1", "owner") is True
+    assert await manager.can_access_thread("chat1", "intruder") is False
+    await manager.index_new_chat("chat1", "intruder", _first_message())
+    assert await manager.fetch_chats("intruder") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator", ["::child::", "::planner::", "::usage::"])
+async def test_descendant_threads_require_access_to_their_chat(separator):
+    """Another user cannot create a descendant thread the chat's owner has not used yet."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+    await manager.index_new_chat("chat1", "owner", _first_message())
+    owned = await _manager_with_owned_chat("chat2", "owner")
+    manager.checkpointer = owned.checkpointer
+
+    for chat_id in ("chat1", "chat2"):
+        thread_id = f"{chat_id}{separator}agent"
+        assert await manager.can_access_thread(thread_id, "owner") is True
+        assert await manager.can_access_thread(thread_id, "intruder") is False
+
+
+@pytest.mark.asyncio
+async def test_deleted_chat_without_checkpoints_can_be_reused():
+    from langgraph.checkpoint.memory import InMemorySaver
+    manager = MemoryManager()
+    manager.checkpointer = InMemorySaver()
+    await manager.index_new_chat("chat1", "owner", _first_message())
+
+    await manager.delete_chat("chat1", "intruder")
+    assert await manager.can_access_thread("chat1", "intruder") is False
+
+    await manager.delete_chat("chat1", "owner")
+    assert await manager.can_access_thread("chat1", "intruder") is True
+
+
+@pytest.mark.asyncio
+async def test_prune_threads_is_a_noop_in_memory():
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    manager.checkpointer.aprune = AsyncMock()
+
+    await manager.after_turn("chat1", "owner")
+
+    manager.checkpointer.aprune.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_prune_failure_does_not_raise():
+    from app.services.memory import StorageType
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    manager.storage_type = StorageType.POSTGRES
+    manager.checkpointer.aprune = AsyncMock(side_effect=RuntimeError("serialization failure"))
+
+    await manager.after_turn("chat1", "owner")
+
+
+@pytest.mark.asyncio
+async def test_legacy_indexing_prunes_all_user_threads():
+    from app.services.memory import StorageType
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    await manager.record_chat_usage("chat1", "owner", {"k": {"input_tokens": 1}})
+    manager.storage_type = StorageType.POSTGRES
+    manager.checkpointer.aprune = AsyncMock()
+
+    await manager.fetch_chats("owner")
+
+    assert manager.checkpointer.aprune.await_args_list == [
+        call(["chat1"], strategy="keep_latest"), call(["chat1::usage::k"], strategy="keep_latest"),
+    ]
+
+
+def _failing_prune(*failing_threads):
+    """An aprune mock failing for ``failing_threads``, recording every thread it is called with."""
+    async def aprune(thread_ids, strategy):
+        if thread_ids[0] in failing_threads:
+            raise RuntimeError("serialization failure")
+    return AsyncMock(side_effect=aprune)
+
+
+async def _legacy_manager_on_postgres():
+    from app.services.memory import StorageType
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    await manager.record_chat_usage("chat1", "owner", {"k": {"input_tokens": 1}})
+    manager.storage_type = StorageType.POSTGRES
+    return manager
+
+
+async def _migration_marker(manager, user_id="owner"):
+    from app.services import memory
+    return (await manager.store.aget(memory._CHATS_INDEXED_NAMESPACE, user_id)).value
+
+
+@pytest.mark.asyncio
+async def test_prune_threads_continues_after_a_failure_and_returns_the_failed_threads():
+    from app.services.memory import StorageType
+    manager = MemoryManager()
+    manager.storage_type = StorageType.POSTGRES
+    manager.checkpointer = MagicMock()
+    manager.checkpointer.aprune = _failing_prune("b")
+
+    assert await manager.prune_threads(["a", "b", "c"]) == ["b"]
+    assert [c.args[0] for c in manager.checkpointer.aprune.await_args_list] == [["a"], ["b"], ["c"]]
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_records_no_pending_threads_when_pruning_succeeds():
+    manager = await _legacy_manager_on_postgres()
+    manager.checkpointer.aprune = _failing_prune()
+
+    await manager.fetch_chats("owner")
+
+    assert await _migration_marker(manager) == {"indexed": True, "pending_prune": [], "prune_attempts": 1}
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_retries_only_failed_threads_without_rescanning():
+    manager = await _legacy_manager_on_postgres()
+    manager.checkpointer.aprune = _failing_prune("chat1::usage::k")
+    alist_calls = _counting_alist(manager)
+
+    await manager.fetch_chats("owner")
+    assert (await _migration_marker(manager))["pending_prune"] == ["chat1::usage::k"]
+
+    manager.checkpointer.aprune = _failing_prune()
+    chats = await manager.fetch_chats("owner")
+
+    assert [c["id"] for c in chats] == ["chat1"]
+    manager.checkpointer.aprune.assert_awaited_once_with(["chat1::usage::k"], strategy="keep_latest")
+    assert await _migration_marker(manager) == {"indexed": True, "pending_prune": [], "prune_attempts": 2}
+    # Only the first listing scanned the checkpoints.
+    assert alist_calls == [{"user_id": "owner"}]
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_gives_up_pruning_after_max_attempts():
+    from app.services import memory
+    manager = await _legacy_manager_on_postgres()
+    manager.checkpointer.aprune = _failing_prune("chat1::usage::k")
+
+    for _ in range(memory._LEGACY_PRUNE_MAX_ATTEMPTS + 2):
+        await manager.fetch_chats("owner")
+
+    tried = [c.args[0] for c in manager.checkpointer.aprune.await_args_list]
+    assert tried.count(["chat1::usage::k"]) == memory._LEGACY_PRUNE_MAX_ATTEMPTS
+    assert (await _migration_marker(manager))["pending_prune"] == []
+
+
+@pytest.mark.asyncio
+async def test_interrupted_legacy_migration_is_not_rescanned():
+    """The marker is written before pruning, so an interrupted prune only leaves threads pending."""
+    manager = await _legacy_manager_on_postgres()
+    manager.checkpointer.aprune = AsyncMock(side_effect=asyncio.CancelledError())
+    alist_calls = _counting_alist(manager)
+
+    with pytest.raises(asyncio.CancelledError):
+        await manager.fetch_chats("owner")
+    assert (await _migration_marker(manager))["pending_prune"] == ["chat1", "chat1::usage::k"]
+
+    manager.checkpointer.aprune = _failing_prune()
+    assert [c["id"] for c in await manager.fetch_chats("owner")] == ["chat1"]
+    assert alist_calls == [{"user_id": "owner"}]
+    assert (await _migration_marker(manager))["pending_prune"] == []
 
 @pytest.mark.asyncio
 async def test_fetch_messages_returns_nothing_for_another_users_chat():
@@ -725,3 +1091,50 @@ async def test_fetch_messages_skips_ai_message_without_text():
     messages = await manager.fetch_messages("chat1", "user1", {})
 
     assert messages == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_chats_never_migrates_on_a_new_installation():
+    """Without legacy chats, listing reads the chat index only and never scans checkpoints."""
+    manager = await _manager_with_owned_chat("chat1", "owner")
+    manager.has_legacy_chats = False
+    alist_calls = _counting_alist(manager)
+
+    assert await manager.fetch_chats("owner") == []
+    await manager.after_turn("chat1", "owner")
+    assert [c["id"] for c in await manager.fetch_chats("owner")] == ["chat1"]
+    assert alist_calls == []
+
+
+def _manager_with_db(has_checkpoints: bool) -> tuple[MemoryManager, MagicMock]:
+    """A manager whose db_pool answers the "any checkpoint?" query."""
+    cursor = MagicMock()
+    cursor.fetchone = AsyncMock(return_value=(has_checkpoints,))
+    conn = MagicMock()
+    conn.execute = AsyncMock(return_value=cursor)
+    pool = MagicMock()
+    pool.connection.return_value.__aenter__ = AsyncMock(return_value=conn)
+    pool.connection.return_value.__aexit__ = AsyncMock(return_value=False)
+    manager = MemoryManager()
+    manager.db_pool = pool
+    return manager, conn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_checkpoints", [True, False])
+async def test_detect_legacy_chats_on_first_start(has_checkpoints):
+    """An installation with checkpoints when the chat index is introduced is an upgrade."""
+    manager, _ = _manager_with_db(has_checkpoints)
+
+    assert await manager._detect_legacy_chats() is has_checkpoints
+
+
+@pytest.mark.asyncio
+async def test_detect_legacy_chats_is_decided_once():
+    """A new installation stays without legacy chats after its chats are created."""
+    manager, conn = _manager_with_db(has_checkpoints=False)
+    assert await manager._detect_legacy_chats() is False
+
+    conn.execute.return_value.fetchone = AsyncMock(return_value=(True,))
+    assert await manager._detect_legacy_chats() is False
+    assert conn.execute.await_count == 1

@@ -155,6 +155,9 @@ async def _serve_websocket(websocket: WebSocket, thread_id: str, user_id: str, l
             if not target_agent:
                 continue
             input_data = await _build_input_data(target_agent, target_config, ws_request)
+            if isinstance(input_data, dict):
+                # Index a new chat before running it, so it is listed even if the post-turn housekeeping fails.
+                await websocket.app.memory_manager.index_new_chat(thread_id, user_id, input_data["messages"][0])
 
             # A run can need OAuth2 several times (e.g. a plan whose subtasks use
             # different agents), so authenticate and resume until it completes.
@@ -213,6 +216,9 @@ async def _serve_websocket(websocket: WebSocket, thread_id: str, user_id: str, l
         finally:
             if message_opened and websocket.client_state == WebSocketState.CONNECTED:
                 await websocket.send_text("</message>")
+            if ws_request is not None:
+                agent_names = agent.child_agents.keys() if isinstance(agent, SupervisorGraph) else ()
+                await websocket.app.memory_manager.after_turn(thread_id, user_id, agent_names)
 
 async def _handle_single_agent_oauth(
     llm: BaseLanguageModel,

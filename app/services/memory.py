@@ -7,10 +7,37 @@ from psycopg_pool import AsyncConnectionPool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.base import CheckpointMetadata, CheckpointTuple, empty_checkpoint
+from langgraph.store.base import BaseStore
+from langgraph.store.memory import InMemoryStore
+from langgraph.store.postgres.aio import AsyncPostgresStore
+from langchain_core.messages import BaseMessage
 from langchain_core.runnables.config import RunnableConfig
 
 from ..services.agent.loader import DEFAULT_AGENT_NAME
 from ..constants import CONTEXT_PARAMETERS_SUFFIX
+
+# Store namespaces. The chat index holds one small item per chat ({"name", "createdAt"}) so
+# listing chats does not deserialize every checkpoint of every thread.
+_CHATS_NAMESPACE = "chats"
+# The user a chat was indexed for before its first checkpoint (key: chat id): {"user_id": str}.
+# The chat index is per user, so this is what keeps another user from claiming a chat whose
+# first turn failed before writing a checkpoint (see can_access_thread).
+_CHAT_OWNERS_NAMESPACE = ("chat_owners",)
+_STORE_PAGE_SIZE = 100
+
+# One-time migration of chats created before the chat index existed (upgrade from a version
+# that only had the checkpointer). It is only needed when upgrading an installation that
+# already has checkpoints; a new installation indexes every chat from its first turn and
+# never runs it. See MemoryManager._detect_legacy_chats.
+#
+# Records whether this installation predates the chat index: {"legacy_chats": bool}.
+_CHAT_INDEX_INSTALL_NAMESPACE = ("chats_index",)
+_CHAT_INDEX_INSTALL_KEY = "install"
+# Users whose pre-upgrade chats have already been migrated (key: user id):
+# {"indexed": True, "pending_prune": [thread ids not pruned yet], "prune_attempts": int}.
+_CHATS_INDEXED_NAMESPACE = ("chats_indexed",)
+# How many times the migration tries to prune a user's pre-upgrade threads before giving up.
+_LEGACY_PRUNE_MAX_ATTEMPTS = 3
 
 class StorageType(str, Enum):
     """Enum for different types of memory storage."""
@@ -75,6 +102,34 @@ def _split_thread_id(thread_id: str) -> tuple[str, str | None]:
             return chat_id, agent
     return thread_id, None
 
+
+def _chats_namespace(user_id: str) -> tuple[str, ...]:
+    # Namespace labels cannot contain periods.
+    return (_CHATS_NAMESPACE, user_id.replace("%", "%25").replace(".", "%2E"))
+
+
+def chat_thread_ids(chat_id: str, agent_names) -> list[str]:
+    """The chat's own thread and the threads its child agents may use (``<chat_id>::child::<agent>``, ``<chat_id>::planner::<agent>``)."""
+    thread_ids = [chat_id]
+    for name in agent_names:
+        thread_ids += [f"{chat_id}{separator}{name}" for separator in _CHILD_THREAD_SEPARATORS]
+    return thread_ids
+
+def _chat_metadata_from_first_message(message: BaseMessage, name: str = "") -> dict:
+    """The chat's name and creation date, taken from its first message unless ``name`` is given."""
+    additional_kwargs = message.additional_kwargs or {}
+    if not name:
+        request_metadata = additional_kwargs.get("request_metadata", {})
+        summary_label = request_metadata.get("labels", {}).get("summary", "")
+        if summary_label:
+            # Use summary label as chat name if available, sanitizing it by removing any HTML tags
+            name = re.sub(r'<[^>]+>', '', summary_label)
+        else:
+            # Use content of first User message as default chat name
+            name = request_metadata.get("user_input", "") or "Untitled Chat"
+    return {"name": name, "created_at": additional_kwargs.get("created_at")}
+
+
 class MemoryManager:
     """
     Manages chat memories using a database or in-memory storage.
@@ -84,7 +139,11 @@ class MemoryManager:
         self.db_url = os.environ.get("DB_CONNECTION_STRING", "")
         self.db_pool: AsyncConnectionPool | None = None
         self.checkpointer: AsyncPostgresSaver | InMemorySaver | None = None
+        self.store: BaseStore = InMemoryStore()
         self.storage_type: StorageType | None = None
+        # Whether there are chats from before the chat index that may still need to be migrated.
+        # Only ever True for a Postgres installation upgraded from a version without the index.
+        self.has_legacy_chats = False
 
     async def initialize(self):
         if os.environ.get("DB_ENABLED", "false").lower() == "true":
@@ -102,7 +161,12 @@ class MemoryManager:
             self.checkpointer = AsyncPostgresSaver(self.db_pool)  # type: ignore[arg-type]
 
             await self.checkpointer.setup()
+
+            store = AsyncPostgresStore(self.db_pool)  # type: ignore[arg-type]
+            await store.setup()
+            self.store = store
             self.storage_type = StorageType.POSTGRES
+            self.has_legacy_chats = await self._detect_legacy_chats()
 
             logging.info("Using PostgreSQL Checkpointer for checkpoints.")
         else:
@@ -111,6 +175,33 @@ class MemoryManager:
             
             logging.info("Using InMemorySaver for checkpoints.")
                         
+    async def _detect_legacy_chats(self) -> bool:
+        """
+        Tell whether this installation has chats from before the chat index (i.e. it was upgraded).
+
+        Decided once, on the first start of a version with the chat index, and stored so later
+        starts reuse the answer: if checkpoints already exist then, the installation is an
+        upgrade and its pre-existing chats are migrated (lazily, per user, see ``fetch_chats``).
+        A new installation has no checkpoints on its first start, so it is recorded as having
+        no legacy chats and the migration never runs, even after chats are created.
+        """
+        item = await self.store.aget(_CHAT_INDEX_INSTALL_NAMESPACE, _CHAT_INDEX_INSTALL_KEY)
+        if item:
+            return bool(item.value.get("legacy_chats"))
+
+        assert self.db_pool is not None
+        async with self.db_pool.connection() as conn:
+            cursor = await conn.execute("SELECT EXISTS (SELECT 1 FROM checkpoints)")
+            row = await cursor.fetchone()
+        legacy_chats = bool(row and row[0])
+
+        await self.store.aput(
+            _CHAT_INDEX_INSTALL_NAMESPACE, _CHAT_INDEX_INSTALL_KEY, {"legacy_chats": legacy_chats}, index=False,
+        )
+        if legacy_chats:
+            logging.info("Existing chats found: they will be added to the chat index the first time each user lists their chats.")
+        return legacy_chats
+
     async def destroy(self):
         if self.db_pool:
             await self.db_pool.close()
@@ -168,43 +259,107 @@ class MemoryManager:
         """
         Extract chat metadata from a checkpoint tuple.
         """
-        metadata = checkpointTuple.metadata
-        channel_values = checkpointTuple.checkpoint.get("channel_values", {})
+        name = checkpointTuple.metadata.get("chat_name", "")
+        messages = checkpointTuple.checkpoint.get("channel_values", {}).get("messages_history", [])
+        if not messages:
+            return {"name": name, "created_at": None}
+        # First message is used for chat metadata
+        return _chat_metadata_from_first_message(messages[0], name)
 
-        name = metadata.get("chat_name", "")
-        created_at = None
-        
-        messages = channel_values.get("messages_history", [])
-        if messages and len(messages) > 0:
-            # First message is used for chat metadata
-            message = messages[0]
-
-            additional_kwargs = message.additional_kwargs
-            created_at = additional_kwargs.get("created_at") if additional_kwargs else None
-
-            if not name:
-                request_metadata = message.additional_kwargs.get("request_metadata", {})
-
-                user_input = request_metadata.get("user_input", "")
-                labels = request_metadata.get("labels", {})
-
-                summary_label = labels.get("summary", "")
-                if summary_label:
-                    # Use summary label as chat name if available, sanitizing it by removing any HTML tags
-                    name = re.sub(r'<[^>]+>', '', summary_label)
-                else:
-                    # Use content of first User message as default chat name
-                    name = user_input if user_input else "Untitled Chat"
-
+    @staticmethod
+    def _chat_row(chat_id: str, user_id: str, value: dict) -> dict:
         return {
-            "name": name,
-            "created_at": created_at
+            "id": chat_id,
+            "userId": user_id,
+            "name": value.get("name"),
+            "createdAt": value.get("createdAt"),
         }
+
+    async def _index_chat(self, chat_id: str, user_id: str, chat_metadata: dict) -> None:
+        await self.store.aput(
+            _chats_namespace(user_id),
+            chat_id,
+            {"name": chat_metadata.get("name"), "createdAt": chat_metadata.get("created_at")},
+            index=False,
+        )
+
+    async def prune_threads(self, thread_ids: list[str]) -> list[str]:
+        """
+        Keep only the latest checkpoint of each thread (with its pending writes), deleting the older ones.
+
+        The latest checkpoint holds the whole state (including ``messages_history``), so the
+        thread can still be resumed and its history read; only time travel to older
+        checkpoints is lost, which the agent does not use. Only the Postgres checkpointer
+        supports pruning; with the in-memory one this is a no-op.
+
+        Each thread is pruned on its own, so a failure (e.g. a concurrent prune of the same
+        thread) does not stop the others. Failures are logged, never raised: pruning is
+        housekeeping and must not break the chat.
+
+        Returns:
+            The threads that could not be pruned.
+        """
+        if self.storage_type != StorageType.POSTGRES:
+            return []
+        failed = []
+        for thread_id in thread_ids:
+            try:
+                await self.get_checkpointer().aprune([thread_id], strategy="keep_latest")
+            except Exception as e:
+                logging.warning(f"Failed to prune checkpoints of thread {thread_id}: {e}")
+                failed.append(thread_id)
+        return failed
+
+    async def index_new_chat(self, chat_id: str, user_id: str, first_message: BaseMessage) -> None:
+        """
+        Index a chat before its first turn runs, from the message that starts it.
+
+        Indexing up front means a chat whose post-turn housekeeping fails or is interrupted
+        (see ``after_turn``) is still listed. A chat that is already indexed, or that already
+        has messages (one from before the chat index, indexed from its checkpoint instead),
+        is left as is. A failure is only logged: ``after_turn`` indexes the chat too.
+
+        Args:
+            chat_id: The ID of the chat thread.
+            user_id: The ID of the user.
+            first_message: The user message of the turn about to run.
+        """
+        try:
+            if await self.store.aget(_chats_namespace(user_id), chat_id):
+                return
+            config = RunnableConfig(configurable={"thread_id": chat_id})
+            checkpoint_tuple = await self.get_checkpointer().aget_tuple(config=config)
+            if checkpoint_tuple and not self._is_empty_chat(checkpoint_tuple):
+                return
+            owner = await self.store.aget(_CHAT_OWNERS_NAMESPACE, chat_id)
+            if owner and owner.value.get("user_id") != user_id:
+                return
+            await self.store.aput(_CHAT_OWNERS_NAMESPACE, chat_id, {"user_id": user_id}, index=False)
+            await self._index_chat(chat_id, user_id, _chat_metadata_from_first_message(first_message))
+        except Exception as e:
+            logging.warning(f"Failed to index new chat {chat_id}: {e}")
+
+    async def after_turn(self, chat_id: str, user_id: str, agent_names=()) -> None:
+        """
+        Housekeeping run after each turn of a chat: index the chat if it is not yet in the
+        chat index and prune the old checkpoints of the chat's threads.
+
+        Args:
+            chat_id: The ID of the chat thread.
+            user_id: The ID of the user.
+            agent_names: Names of the child agents, whose threads are pruned too.
+        """
+        try:
+            # fetch_chat indexes the chat if it is not yet indexed and has messages.
+            await self.fetch_chat(chat_id, user_id)
+        except Exception as e:
+            logging.warning(f"Failed to index chat {chat_id}: {e}")
+        await self.prune_threads(chat_thread_ids(chat_id, agent_names))
 
     async def fetch_chats(self, user_id: str, filters: dict = {}) -> list:
         """
         TODO: implement filtering logic.
-        Fetch chat threads from the database for a specific user.
+        Fetch the chats of a specific user from the chat index.
 
         Args:
             user_id: The ID of the user.
@@ -213,13 +368,84 @@ class MemoryManager:
         Returns:
             A list of chat thread records.
         """
+        # One-time migration after an upgrade: the first time each user lists their chats,
+        # their chats created before the chat index existed are indexed (and their threads
+        # pruned). That first listing is as slow as before the upgrade; every later one only
+        # reads the index. On a new installation has_legacy_chats is False and this never runs.
+        if self.has_legacy_chats:
+            marker = await self.store.aget(_CHATS_INDEXED_NAMESPACE, user_id)
+            if not marker:
+                await self._index_legacy_chats(user_id)
+            elif marker.value.get("pending_prune"):
+                # A previous migration could not prune some threads: retry only those.
+                await self._prune_legacy_threads(user_id, marker.value["pending_prune"], marker.value.get("prune_attempts", 0))
+
+        rows = []
+        offset = 0
+        while True:
+            items = await self.store.asearch(_chats_namespace(user_id), limit=_STORE_PAGE_SIZE, offset=offset)
+            rows += [self._chat_row(item.key, user_id, item.value) for item in items]
+            if len(items) < _STORE_PAGE_SIZE:
+                return rows
+            offset += len(items)
+
+    async def _index_legacy_chats(self, user_id: str) -> None:
+        """
+        Upgrade migration: index the user's pre-upgrade chats from their checkpoints and prune
+        all of the user's threads. The scan runs at most once per user (see ``fetch_chats``).
+        """
+        thread_ids: set[str] = set()
+        for row in await self._scan_chats(user_id, thread_ids):
+            # Chats already indexed (e.g. renamed, or used since the index exists) are up to date.
+            if await self.store.aget(_chats_namespace(user_id), row["id"]):
+                continue
+            await self._index_chat(row["id"], user_id, {"name": row["name"], "created_at": row["createdAt"]})
+
+        await self._prune_legacy_threads(user_id, sorted(thread_ids), attempts=0)
+
+    async def _prune_legacy_threads(self, user_id: str, thread_ids: list[str], attempts: int) -> None:
+        """
+        Prune the user's pre-upgrade threads and record the ones still to prune in the migration marker.
+
+        The marker is written before pruning, with every thread pending, so the user is never
+        scanned again even if pruning is interrupted: the chats are already indexed and the
+        next listing only retries the pending threads. After ``_LEGACY_PRUNE_MAX_ATTEMPTS``
+        attempts the remaining threads are given up on, so a thread that can never be pruned
+        does not cost every listing a retry.
+        """
+        await self._write_migration_marker(user_id, thread_ids, attempts)
+        failed = await self.prune_threads(thread_ids)
+        attempts += 1
+        if failed and attempts >= _LEGACY_PRUNE_MAX_ATTEMPTS:
+            logging.warning(
+                f"Giving up pruning {len(failed)} pre-upgrade thread(s) of user {user_id} after {attempts} attempts."
+            )
+            failed = []
+        await self._write_migration_marker(user_id, failed, attempts)
+
+    async def _write_migration_marker(self, user_id: str, pending_prune: list[str], attempts: int) -> None:
+        await self.store.aput(
+            _CHATS_INDEXED_NAMESPACE,
+            user_id,
+            {"indexed": True, "pending_prune": pending_prune, "prune_attempts": attempts},
+            index=False,
+        )
+
+    async def _scan_chats(self, user_id: str, thread_ids: set[str]) -> list:
+        """
+        Build the user's chat list by scanning their checkpoints (slow: reads every checkpoint).
+
+        The IDs of all the user's threads (including child, planner and usage threads) are added to ``thread_ids``.
+        """
         rows = []
 
         chat_ids = set()
         async for checkpoint_tuple in self.get_checkpointer().alist(config=None, filter={"user_id": user_id}):
             chat_id = checkpoint_tuple.config.get("configurable", {}).get("thread_id", "")
             user_id = checkpoint_tuple.metadata.get("user_id", "")
-            
+            if chat_id:
+                thread_ids.add(chat_id)
+
             if not chat_id or not user_id:
                 continue
 
@@ -262,6 +488,12 @@ class MemoryManager:
         for thread_id in thread_ids:
             await self.get_checkpointer().adelete_thread(thread_id)
             logging.debug(f"Deleted thread: {thread_id}, user_id: {user_id}")
+
+        namespace = _chats_namespace(user_id)
+        while items := await self.store.asearch(namespace, limit=_STORE_PAGE_SIZE):
+            for item in items:
+                await self.store.adelete(namespace, item.key)
+                await self._delete_chat_owner(item.key, user_id)
 
     async def _load_token_usage(self, user_id: str, chat_id: str) -> list[tuple[str, dict]]:
         """Read the token usage recorded in the threads of a user's chat.
@@ -341,7 +573,8 @@ class MemoryManager:
 
     async def fetch_chat(self, chat_id: str, user_id: str) -> dict | None:
         """
-        Fetch a specific chat thread from the database.
+        Fetch a specific chat thread from the chat index, indexing it from its latest
+        checkpoint if it is not indexed yet.
 
         Args:
             chat_id: The ID of the chat thread.
@@ -349,6 +582,13 @@ class MemoryManager:
         Returns:
             A chat thread record or None if not found.
         """
+        # Fast path: the chat is already indexed. It is not when it is in its first turn, empty,
+        # from before the chat index and not yet migrated, failed to be indexed, or not this user's;
+        # then fall back to its latest checkpoint below.
+        item = await self.store.aget(_chats_namespace(user_id), chat_id)
+        if item:
+            return self._chat_row(chat_id, user_id, item.value)
+
         config = RunnableConfig(configurable={"thread_id": chat_id, "user_id": user_id})
         checkpoint_tuple = await self.get_checkpointer().aget_tuple(config=config)
 
@@ -360,13 +600,8 @@ class MemoryManager:
                 return None
 
             chat_metadata = self._get_chat_metadata(checkpoint_tuple)
-            chat = {
-                "id": chat_id,
-                "userId": user_id,
-                "name": chat_metadata.get("name"),
-                "createdAt": chat_metadata.get("created_at"),
-            }
-            return chat
+            await self._index_chat(chat_id, user_id, chat_metadata)
+            return self._chat_row(chat_id, user_id, {"name": chat_metadata.get("name"), "createdAt": chat_metadata.get("created_at")})
 
         return None
 
@@ -375,7 +610,9 @@ class MemoryManager:
         Check whether a user may read or write a thread.
 
         A thread that does not exist yet can be used by anyone, as it will be created for
-        that user. An existing thread can only be used by the user that owns its latest
+        that user, unless another user's chat was indexed under it before its first turn
+        failed (see ``index_new_chat``). A descendant thread (child agent, planner or usage)
+        also requires access to its chat. An existing thread can only be used by the user that owns its latest
         checkpoint; one without an owner is refused.
 
         Args:
@@ -387,12 +624,24 @@ class MemoryManager:
         if not user_id:
             return False
 
+        # A child-agent, planner or usage thread belongs to its chat: without this, another
+        # user could create one the chat's owner has not used yet.
+        chat_id = _split_thread_id(thread_id)[0]
+        if chat_id != thread_id and not await self.can_access_thread(chat_id, user_id):
+            return False
+
         config = RunnableConfig(configurable={"thread_id": thread_id})
         checkpoint_tuple = await self.get_checkpointer().aget_tuple(config=config)
         if not checkpoint_tuple:
-            return True
+            owner = await self.store.aget(_CHAT_OWNERS_NAMESPACE, thread_id)
+            return not owner or owner.value.get("user_id") == user_id
 
         return checkpoint_tuple.metadata.get("user_id") == user_id
+
+    async def _delete_chat_owner(self, chat_id: str, user_id: str) -> None:
+        owner = await self.store.aget(_CHAT_OWNERS_NAMESPACE, chat_id)
+        if owner and owner.value.get("user_id") == user_id:
+            await self.store.adelete(_CHAT_OWNERS_NAMESPACE, chat_id)
 
     async def update_chat(self, chat_id: str, user_id: str, chat_data: dict) -> dict | None:
         """
@@ -405,26 +654,14 @@ class MemoryManager:
         Returns:
             The updated chat thread record.
         """
-        name = chat_data.get("name")
-        
-        if name and isinstance(name, str) and len(name) > 0:
-            config = RunnableConfig(configurable={ "thread_id": chat_id, "user_id": user_id, "checkpoint_ns": ""})
-            
-            checkpoint_tuple = await self.get_checkpointer().aget_tuple(config)
-            
-            if checkpoint_tuple and checkpoint_tuple.metadata.get("user_id") == user_id:
-                current_metadata = dict(checkpoint_tuple.metadata) if checkpoint_tuple.metadata else {}
-
-                new_metadata = {**current_metadata, "chat_name": name}
-
-                await self.get_checkpointer().aput(
-                    config=config,
-                    checkpoint=checkpoint_tuple.checkpoint,
-                    metadata=cast(CheckpointMetadata, new_metadata),
-                    new_versions={}
-                )
-
         chat = await self.fetch_chat(chat_id, user_id)
+        if not chat:
+            return None
+
+        name = chat_data.get("name")
+        if name and isinstance(name, str):
+            chat["name"] = name
+            await self._index_chat(chat_id, user_id, {"name": name, "created_at": chat.get("createdAt")})
 
         return chat
     
@@ -449,6 +686,11 @@ class MemoryManager:
             for thread_id in thread_ids:
                 await self.get_checkpointer().adelete_thread(thread_id)
                 logging.debug(f"Deleted thread: {thread_id}, user_id: {user_id}")
+
+        # Outside the ownership check: a chat indexed before its first turn may have no
+        # checkpoint (the turn failed), and the user's namespace only holds their own chats.
+        await self.store.adelete(_chats_namespace(user_id), chat_id)
+        await self._delete_chat_owner(chat_id, user_id)
 
     async def fetch_messages(self, chat_id: str, user_id: str, filters: dict = {}) -> list:
         """

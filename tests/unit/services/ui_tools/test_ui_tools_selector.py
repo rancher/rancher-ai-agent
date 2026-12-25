@@ -833,6 +833,24 @@ class TestCreateUIToolsSelector:
 # Integration Tests
 # ============================================================================
 
+class TestSelectorReasoning:
+    """UI tools selection must not trigger the reasoning phase of Ollama thinking models."""
+
+    def test_selector_disables_reasoning_for_ollama(self, sample_ui_tool):
+        from langchain_ollama import ChatOllama
+        from app.services.ui_tools.models import UIToolsConfig, UIToolsConfigData
+        from app.services.ui_tools.selector import create_ui_tools_selector
+
+        llm = ChatOllama(model="qwen3:14b", base_url="http://localhost:11434")
+
+        with patch("app.services.ui_tools.selector.load_ui_tools_from_configmap") as mock_load:
+            mock_load.return_value = UIToolsConfigData(config=UIToolsConfig(enabled=True), tools=[sample_ui_tool])
+            selector = create_ui_tools_selector(llm, {"name": "test", "tools": [sample_ui_tool.name]})
+
+        assert selector.llm.reasoning is False
+        assert llm.reasoning is None
+
+
 class TestUIToolsSelectorIntegration:
     """Integration tests for UIToolsSelector."""
     

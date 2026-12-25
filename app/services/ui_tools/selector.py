@@ -5,7 +5,10 @@ This module implements a generic UI tools selector that works with the LLM provi
 
 import json
 import logging
+from dataclasses import replace
 from typing import Optional, List, Any
+
+import yaml
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import Tool
@@ -14,6 +17,108 @@ from pydantic import create_model, Field
 from .loader import load_ui_tools_from_configmap
 from .models import UITool, UIToolCall
 from .validator import create_ui_tools_validator
+
+# UI tool fields that hold the YAML of an existing resource. When the resource is part of the
+# MCP data, the field is filled in from it instead of making the LLM retype it token by token.
+RESOURCE_YAML_FIELDS = {
+    "show-yaml": "yaml",
+    "show-yaml-diff": "original",
+}
+
+
+def parse_resources(mcp_data: Optional[str]) -> List[dict]:
+    """
+    Collect the Kubernetes resources (objects with a kind and a metadata.name) in the MCP data.
+
+    The data is the raw JSON of the last tool call for a directly targeted agent, or labelled
+    YAML documents when it comes through the supervisor. Returns an empty list if it is neither.
+    """
+    if not mcp_data:
+        return []
+    try:
+        documents = [json.loads(mcp_data)]
+    except json.JSONDecodeError:
+        try:
+            documents = list(yaml.safe_load_all(mcp_data.strip().removeprefix("[MCP result payloads]:").lstrip()))
+        except yaml.YAMLError:
+            return []
+
+    resources = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                collect(item)
+        elif isinstance(value, dict):
+            metadata = value.get("metadata")
+            if value.get("kind") and isinstance(metadata, dict) and metadata.get("name"):
+                resources.append(value)
+            else:
+                for item in value.values():
+                    collect(item)
+
+    collect(documents)
+    return resources
+
+
+def find_resource(resources: List[dict], tool_input: dict) -> Optional[dict]:
+    """
+    Find the resource a UI tool call refers to, by kind, name and (when both have one) namespace.
+
+    Returns None if there is no match, or if several resources match.
+    """
+    namespace = tool_input.get("resourceNamespace")
+    matches = [
+        r for r in resources
+        if str(r["kind"]).lower() == str(tool_input.get("resourceKind")).lower()
+        and r["metadata"]["name"] == tool_input.get("resourceName")
+        and (not namespace or r["metadata"].get("namespace") in (None, namespace))
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def hide_resource_yaml_field(ui_tool: UITool) -> UITool:
+    """Return a copy of the UI tool without its resource YAML field, so the LLM does not write it."""
+    field = RESOURCE_YAML_FIELDS.get(ui_tool.name)
+    if not field or field not in ui_tool.schema.properties:
+        return ui_tool
+
+    # The call instructions tell the LLM to reproduce the YAML, and models then write the field
+    # even though it is not in the schema. Replace them instead of only removing the placeholder.
+    prompt = ui_tool.prompt.partition("When you call this tool:")[0].replace(f"{{{field}}}", "")
+    prompt += (
+        "When you call this tool: identify the resource by kind, name and namespace, and fill in the other fields. "
+        f"The `{field}` field is added automatically: do NOT provide it."
+    )
+
+    return replace(
+        ui_tool,
+        prompt=prompt,
+        schema=replace(
+            ui_tool.schema,
+            properties={k: v for k, v in ui_tool.schema.properties.items() if k != field},
+            required=[r for r in ui_tool.schema.required or [] if r != field],
+        ),
+    )
+
+
+def fill_resource_yaml(ui_tool_calls: List[UIToolCall], resources: List[dict]) -> None:
+    """
+    Fill in the resource YAML field of each call from the fetched resources.
+
+    When the resource was not fetched the field stays missing, so validation drops the call.
+    """
+    for call in ui_tool_calls:
+        field = RESOURCE_YAML_FIELDS.get(call.tool_name)
+        if not field:
+            continue
+        call.input.pop(field, None)
+        resource = find_resource(resources, call.input)
+        if resource:
+            call.input[field] = yaml.safe_dump(resource, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        else:
+            logging.warning(f"UI tool '{call.tool_name}' refers to a resource that was not fetched: {call.input.get('resourceName')}")
+
 
 def filter_tool(ui_tool: UITool, ui_tools_selectors: list[str]) -> bool:
     """
@@ -263,7 +368,11 @@ If no tools are appropriate, do not invoke any tools."""
         
         try:
             # Convert UITools to LangChain Tool objects with proper schemas
-            langchain_tools = [ui_tool_to_langchain_tool(tool) for tool in self.filtered_tools]
+            resources = parse_resources(mcp_data)
+            langchain_tools = [
+                ui_tool_to_langchain_tool(hide_resource_yaml_field(tool) if resources else tool)
+                for tool in self.filtered_tools
+            ]
             
             # Bind tools to the LLM for structured tool calling
             llm_with_tools = self.llm.bind_tools(langchain_tools)
@@ -289,6 +398,9 @@ If no tools are appropriate, do not invoke any tools."""
             ui_tool_calls = self._extract_tool_calls_from_response(response, self.filtered_tools)
             logging.debug(f"UI tool selection result: {len(ui_tool_calls)} UI tools selected before validation")
             
+            if resources:
+                fill_resource_yaml(ui_tool_calls, resources)
+
             # Sanitize and validate tool calls against schema
             ui_tools_list = self._sanitize_ui_tools(ui_tool_calls, self.filtered_tools)
             logging.debug(f"UI tool selection result after validation: {len(ui_tools_list)} valid UI tools")

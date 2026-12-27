@@ -22,7 +22,7 @@ dependencies = [
     "fastmcp==4.2.11",
     "kubernetes==37.0.3",
     "langchain-aws==1.10.4",
-    "psycopg[binary,pool]==3.3.10",
+    "psycopg[binary,pool]==3.3.11",
     "kopf==1.45.2",
     "authlib==1.9.12",
 ]

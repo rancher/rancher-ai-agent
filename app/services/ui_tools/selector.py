@@ -11,6 +11,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import Tool
 from pydantic import create_model, Field
 
+from ..llm import without_reasoning
 from .loader import load_ui_tools_from_configmap
 from .models import UITool, UIToolCall
 from .validator import create_ui_tools_validator
@@ -436,4 +437,5 @@ def create_ui_tools_selector(llm: BaseChatModel, ui_tools_config: dict[str, Any]
     system_prompt = system_prompt or ui_tools_config_data.config.system_prompt
     max_tools = ui_tools_config_data.config.max_tools or 5
     
-    return UIToolsSelector(llm, system_prompt, filtered_tools, max_tools)
+    # Picking UI tools is a short selection step: skip the reasoning phase of thinking models.
+    return UIToolsSelector(without_reasoning(llm), system_prompt, filtered_tools, max_tools)

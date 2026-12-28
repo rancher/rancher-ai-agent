@@ -156,6 +156,19 @@ def get_llm_with_model(model: str) -> BaseChatModel:
     return get_llm(model_override=model)
 
 
+def without_reasoning(llm: BaseChatModel) -> BaseChatModel:
+    """
+    Returns a copy of the LLM with reasoning ("thinking") disabled.
+
+    Thinking models served by Ollama (e.g. qwen3) reason by default, which adds hundreds of
+    hidden tokens to short selection steps. Only ChatOllama is affected; any other LLM is
+    returned unchanged, and the original instance is never modified.
+    """
+    if isinstance(llm, ChatOllama):
+        return llm.model_copy(update={"reasoning": False})
+    return llm
+
+
 def get_active_llm() -> str:
     """
     Retrieves the active LLM identifier from environment variables.

@@ -9,6 +9,7 @@ from app.services.llm import (
     get_active_llm,
     get_llm_model,
     close_openai_ca_clients,
+    without_reasoning,
 )
 
 @pytest.fixture(autouse=True)
@@ -252,3 +253,18 @@ def test_get_llm_with_model_uses_get_llm(mock_openai):
         mock_openai.assert_called_once_with(model="gpt-4o-mini", stream_usage=True)
         assert llm == mock_openai.return_value
 
+
+def test_without_reasoning_disables_it_for_ollama_only_on_the_copy():
+    llm = llm_module.ChatOllama(model="qwen3:14b", base_url="http://localhost:11434")
+
+    result = without_reasoning(llm)
+
+    assert result.reasoning is False
+    assert result.model == "qwen3:14b"
+    assert llm.reasoning is None
+
+
+def test_without_reasoning_returns_other_llms_unchanged():
+    llm = llm_module.ChatOpenAI(model="gpt-4", api_key="fake-key")
+
+    assert without_reasoning(llm) is llm

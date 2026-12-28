@@ -54,6 +54,8 @@ class MockWebSocket:
         self.app.memory_manager.storage_type = MagicMock(value="in-memory")
         self.app.memory_manager.get_checkpointer = MagicMock(return_value=MagicMock())
         self.app.memory_manager.can_access_thread = AsyncMock(return_value=True)
+        self.app.memory_manager.index_new_chat = AsyncMock()
+        self.app.memory_manager.after_turn = AsyncMock()
 
     async def accept(self):
         self.accepted = True

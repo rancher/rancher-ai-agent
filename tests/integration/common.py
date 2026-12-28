@@ -126,6 +126,12 @@ class MockMemoryManager:
         from langgraph.checkpoint.memory import MemorySaver
         return MemorySaver()
 
+    async def index_new_chat(self, chat_id, user_id, first_message):
+        """No chat index to maintain in these tests."""
+
+    async def after_turn(self, chat_id, user_id, agent_names=()):
+        """No chat index or checkpoint pruning to maintain in these tests."""
+
 
 def setup_agent_environment(monkeypatch: MonkeyPatch, agent_configs: list[AgentConfig]):
     """Patches the app so the websocket builds agents from ``agent_configs`` without external services."""

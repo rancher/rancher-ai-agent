@@ -223,10 +223,10 @@ The Kubernetes secret referenced by `authenticationSecret` should contain:
 **Flow:**
 1. The agent detects a `401 Unauthorized` response from the MCP server.
 2. It checks for an existing refresh token and attempts a silent token refresh.
-3. If no refresh token is available (or the refresh fails), it initiates the full OAuth flow by sending an authorization URL to the client.
+3. If no refresh token is available (or the refresh fails), it initiates the full OAuth flow by sending an authorization URL to the client and closes the current response.
 4. The user authenticates in a browser popup.
 5. The callback exchanges the authorization code for access and refresh tokens.
-6. The agent resumes the original request with the new access token.
+6. The agent resumes the original request with the new access token, in a new response message.
 
 
 

@@ -387,18 +387,20 @@ def _run_plan_with_oauth2_agents(monkeypatch, oauth_agent_names: list[str]):
             messages = []
             transcript = ""
             # Each subtask streams in its own message, followed by the reducer's answer.
-            while len(messages) < 3:
+            # Each sign-in adds one: its message is closed while waiting for the user.
+            expected_messages = 3 + len(oauth_agent_names)
+            while len(messages) + len(authentication_requests) < expected_messages:
                 text = _receive_until(websocket, "</authentication>", "</message>")
                 transcript += text
                 if text.endswith("</authentication>"):
                     authentication_requests.append(text)
+                    transcript += _receive_until(websocket, "</message>")
                     websocket.send_text("authentication_confirmed")
                 else:
                     messages.append(text)
 
-        # Resuming after OAuth2 streams into the message left open, it never opens another.
         tags = re.findall(r"</?message>", transcript)
-        assert tags == ["<message>", "</message>"] * 3, tags
+        assert tags == ["<message>", "</message>"] * expected_messages, tags
 
         return authentication_requests, "".join(messages), fake_llm
     finally:

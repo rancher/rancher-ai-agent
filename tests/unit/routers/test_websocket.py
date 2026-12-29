@@ -857,8 +857,8 @@ class TestPatchToolResult:
 
 class TestResolveTargetAgentOAuth2:
     @pytest.mark.asyncio
-    async def test_returns_none_when_oauth2_cancelled(self):
-        """When OAuth2 is cancelled for a child agent, should return (None, config)."""
+    async def test_propagates_oauth2_cancelled(self):
+        """A cancel reaches the endpoint, which must not close the message again; nothing is sent."""
         child_agent = MagicMock()
         child_agent.needs_oauth2 = True
         child_agent.config = MagicMock()
@@ -877,10 +877,10 @@ class TestResolveTargetAgentOAuth2:
         llm = MagicMock()
 
         with patch("app.routers.websocket.handle_oauth_authentication", new_callable=AsyncMock, side_effect=OAuth2Canceled("cancelled")):
-            result_agent, result_config = await _resolve_target_agent(supervisor, config, ws_request, websocket, llm)
+            with pytest.raises(OAuth2Canceled):
+                await _resolve_target_agent(supervisor, config, ws_request, websocket, llm)
 
-        assert result_agent is None
-        assert result_config is config
+        websocket.send_text.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_returns_none_when_oauth2_fails(self):
@@ -997,8 +997,6 @@ class TestCallAgentStop:
         mock_record.assert_awaited_once()
         assert mock_record.call_args.args[2] == "partial"
         assert mock_record.call_args.args[3] == STOP_REASON_MESSAGE_MANUAL
-        # Opened the message block
-        websocket.send_text.assert_any_await("<message>")
         # Notified the client that the execution was stopped by the user
         websocket.send_text.assert_any_await(_build_stop_reply(STOP_REASON_MESSAGE_MANUAL))
         assert _build_stop_reply(STOP_REASON_MESSAGE_MANUAL) == '<stop-message>{"reason": "message-manual-stop"}</stop-message>'
@@ -1063,24 +1061,6 @@ class TestCallAgentStop:
 
         with pytest.raises(NeedsOauth2):
             await _call_agent(agent=agent, input_data={"messages": []}, config={"configurable": {}}, websocket=websocket)
-
-    @pytest.mark.asyncio
-    async def test_resume_does_not_open_message(self):
-        """When resuming after OAuth2 (open_message=False) no new <message> is sent."""
-        agent = _make_stream_agent([_text_event("hello")])
-
-        async def _block():
-            await asyncio.sleep(60)
-
-        websocket = AsyncMock()
-        websocket.receive_text = AsyncMock(side_effect=_block)
-
-        await _call_agent(
-            agent=agent, input_data=None, config={"configurable": {}}, websocket=websocket, open_message=False
-        )
-
-        sent = [call.args[0] for call in websocket.send_text.await_args_list]
-        assert sent == ["hello"]
 
 
 class TestStreamPartialText:

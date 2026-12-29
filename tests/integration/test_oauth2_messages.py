@@ -1,5 +1,6 @@
 """Order of <message> and </message> around an OAuth2 sign-in, frame by frame (rancher/rancher-ai-agent#634)."""
 import json
+import threading
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -115,7 +116,22 @@ def call_math():
 
 def connect(cookies=None, chat_id=""):
     header = {"cookie": "; ".join(f"{k}={v}" for k, v in (cookies or {}).items())}
-    return client.websocket_connect(f"/v1/ws/messages/{chat_id}".rstrip("/"), headers=header)
+    ws = client.websocket_connect(f"/v1/ws/messages/{chat_id}".rstrip("/"), headers=header)
+    serve, ws.served = ws.app, threading.Event()
+
+    async def serve_and_signal(*args):
+        try:
+            await serve(*args)
+        finally:
+            ws.served.set()
+    ws.app = serve_and_signal
+    return ws
+
+
+def disconnect(ws):
+    """Disconnects and waits for the agent to finish; leaving the ``with`` block cancels it at once."""
+    ws.close()
+    assert ws.served.wait(10), "the agent does not end after the disconnect"
 
 
 def run_script(mode):
@@ -213,6 +229,7 @@ def test_disconnect_during_the_wait(env, monkeypatch, mode, during):
         if mode != "single":
             ws.send_text(mode)
         play(ws, *expected)
+        disconnect(ws)
     assert sent[1:] == expected
 
 
@@ -225,6 +242,7 @@ def test_request_after_disconnect(env):
     with connect() as ws:
         metadata = recv(ws).removeprefix("<chat-metadata>").removesuffix("</chat-metadata>")
         play(ws, U(SUPERVISOR), OPEN, AUTH, CLOSE)
+        disconnect(ws)
     with connect(chat_id=json.loads(metadata)["chatId"]) as ws:
         recv(ws)
         play(ws, U(HELLO), OPEN, "Hi, how can I help?", CLOSE)

@@ -47,7 +47,8 @@ def servers():
 
 @pytest.fixture
 def env(monkeypatch):
-    """Two OAuth2 agents. Returns a function taking the LLM answers; a wrong calc_port leaves one active agent."""
+    """Two OAuth2 agents. Returns a function taking the LLM answers; a wrong calc_port leaves one active agent,
+    None configures only one."""
     monkeypatch.delenv("RANCHER_API_TOKEN", raising=False)
     monkeypatch.setenv("PLAN_ENABLED", "false")
     monkeypatch.setenv("PLAN_APPROVAL_ENABLED", "false")
@@ -62,7 +63,7 @@ def env(monkeypatch):
     def setup(responses, calc_port=8010, token=True):
         cfgs = [AgentConfig(name=n, displayName=n, description=n, system_prompt=n,
                             mcp_url=f"http://localhost:{p}/mcp", authentication=AuthenticationType.OAUTH2)
-                for n, p in ((MATH, 8009), (CALC, calc_port))]
+                for n, p in ((MATH, 8009), (CALC, calc_port)) if p]
         setup_agent_environment(monkeypatch, cfgs)
         monkeypatch.setattr("app.routers.websocket.load_agent_configs", lambda: cfgs)
         for n in (MATH, CALC):
@@ -254,8 +255,9 @@ def test_request_after_disconnect(env):
     ("authentication_canceled", []),
     ("hello", [OPEN, FAILED, CLOSE]),
 ], ids=["confirmed", "canceled", "other"])
-def test_single_agent_at_chat_open(env, answer, after):
-    env([AIMessage(content="Hi")], calc_port=8011)
+@pytest.mark.parametrize("calc_port", [8011, None], ids=["one-connected", "one-configured"])
+def test_single_agent_at_chat_open(env, calc_port, answer, after):
+    env([AIMessage(content="Hi")], calc_port=calc_port)
     with connect() as ws:
         assert recv(ws).startswith("<chat-metadata>")
         play(ws, OPEN, AUTH, CLOSE, U(answer), *after)

@@ -191,6 +191,18 @@ def test_failure_after_sign_in(env, monkeypatch, request_text):
         silent(ws)
 
 
+def test_request_after_failed_tool_reload(env, monkeypatch):
+    """The interrupted tool call has a result, so the user can ask again in the same chat."""
+    _, llm = env([call_math(), AIMessage(content="Hi, how can I help?")])
+    monkeypatch.setattr("app.routers.websocket.reload_agent_tools", AsyncMock(side_effect=Exception("no tools")))
+    with connect() as ws:
+        recv(ws)
+        play(ws, U(SUPERVISOR), OPEN, AUTH, CLOSE, U("authentication_confirmed"),
+             OPEN, '<error>{"message": "no tools"}</error>', CLOSE)
+        play(ws, U(HELLO), OPEN, "Hi, how can I help?", CLOSE)
+    assert any(isinstance(m, ToolMessage) for m in llm.all_calls[-1]), "the tool call has no result"
+
+
 @MODES
 def test_silent_refresh(env, request_text):
     responses, frames = run_script(request_text)

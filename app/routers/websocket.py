@@ -180,7 +180,11 @@ async def _serve_websocket(websocket: WebSocket, thread_id: str, user_id: str, l
                         await _patch_tool_result(target_agent, target_config, f"OAuth2 authentication failed: {oauth_err}")
                         break
 
-                    child_graph = await reload_agent_tools(llm, e.agent_cfg, websocket)
+                    try:
+                        child_graph = await reload_agent_tools(llm, e.agent_cfg, websocket)
+                    except Exception as reload_err:
+                        await _patch_tool_result(target_agent, target_config, f"Failed to load the tools: {reload_err}")
+                        raise
                     if isinstance(agent, SupervisorGraph):
                         child_agent_obj = agent.child_agents.get(e.agent_cfg.name)
                         if child_agent_obj:

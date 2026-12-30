@@ -1,5 +1,6 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock
+from langchain_core.messages import AIMessage, HumanMessage
 from app.services.memory import MemoryManager
 
 @pytest.mark.asyncio
@@ -725,3 +726,46 @@ async def test_fetch_messages_skips_ai_message_without_text():
     messages = await manager.fetch_messages("chat1", "user1", {})
 
     assert messages == []
+
+
+async def _rows(*messages) -> list[dict]:
+    """The rows of a chat with these messages stored."""
+    checkpoint_tuple = MagicMock()
+    checkpoint_tuple.metadata = {"user_id": "user1"}
+    checkpoint_tuple.checkpoint = {"channel_values": {"messages_history": list(messages)}}
+    return await _manager_with_thread(checkpoint_tuple).fetch_messages("chat1", "user1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, expected", [
+    ("<think>a</think>One<think>\nb\n</think> pod.", "One pod."),
+    ("<think>a<think>b</think>\n\nOne pod.\n", "One pod."),
+    ("One pod. <think>a\nb", "One pod."),
+    ("One</think> pod.", "One pod."),
+    ("<think>\n\n</think>\n\nOne pod.", "One pod."),
+    ("<think>a", None),
+    ("<think>a</think>\n", None),
+    (" One pod.\n", " One pod.\n"),
+])
+async def test_fetch_messages_returns_no_thoughts(text, expected):
+    """The thoughts are removed from the answers of the model, never from the user's messages."""
+    rows = await _rows(HumanMessage(text), AIMessage(text))
+
+    assert [(row["role"], row["message"]) for row in rows] == [
+        ("user", text), *([("agent", expected)] if expected else [])
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fetch_messages_keeps_what_comes_with_the_thoughts():
+    tools = [{"toolName": "show-yaml", "input": {}}]
+    mcp_response = '<mcp-response>[{"name": "<think>"}]</mcp-response>'
+    rows = await _rows(
+        AIMessage("<think>a</think>", additional_kwargs={"ui_tools": tools}),
+        AIMessage("<think>a</think>", additional_kwargs={"mcp_response": mcp_response}),
+        AIMessage("<think>a", additional_kwargs={"stopped": "new-request"}),
+    )
+
+    assert [(row["message"], row["tools"], row.get("stopped")) for row in rows] == [
+        ("", tools, None), (mcp_response, [], None), ("", [], "new-request"),
+    ]

@@ -109,6 +109,7 @@ A Chat Event tells the UI about one step of the work on a request. It is a `<pro
 - A run that pauses for a confirmation is over: the run after the user's answer is a new Event.
 - A step that is cancelled (a stop, a new request) sends no end, nor does an agent that fails when it answers without supervisor.
 - Events are only streamed, never stored, and never contain the arguments or the result of a tool.
+- Thinking has no frame of its own: the model's thoughts are streamed as it writes them, as text between `<think>` and `</think>`, and the UI builds the thinking Event from that text. They stay in the stored messages, but `MemoryManager.fetch_messages` leaves them out of the chat history.
 
 ---
 

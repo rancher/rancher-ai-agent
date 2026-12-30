@@ -836,7 +836,7 @@ components:
           description: Role of who sent the message. 'agent' is aggregated response from llm/mcp
         message:
           type: string
-          description: The message content. For agent role, multiple messages are concatenated with newlines. Empty for stopped completion markers.
+          description: The message content. For agent role, multiple messages are concatenated with newlines. Empty for stopped completion markers. The model's thoughts (<think>...</think>) are left out of agent messages.
         context:
           oneOf:
             - type: object

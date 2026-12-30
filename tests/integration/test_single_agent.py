@@ -12,6 +12,7 @@ from tests.integration.common import (
     add,
     setup_agent_environment,
     start_mock_mcp_servers,
+    without_chat_events,
 )
 
 import pytest
@@ -65,7 +66,7 @@ def test_websocket_single_prompt():
                     msg += websocket.receive_text()
                 messages.append(msg)
             
-        assert messages == expected_messages_send_to_websocket
+        assert [without_chat_events(m) for m in messages] == expected_messages_send_to_websocket
         assert len(fake_llm.all_calls) == 1, "Expected 1 LLM call"
         assert fake_llm.all_calls[0] == [
             SystemMessage(content=RANCHER_AGENT_PROMPT + CHILD_TOOL_USE_INSTRUCTIONS),
@@ -104,7 +105,7 @@ def test_websocket_multiple_prompts():
                     msg += websocket.receive_text()
                 messages.append(msg)
             
-        assert messages == expected_messages_send_to_websocket
+        assert [without_chat_events(m) for m in messages] == expected_messages_send_to_websocket
         assert len(fake_llm.all_calls) == 2, "Expected 2 LLM calls"
         assert fake_llm.all_calls[0] == [
             SystemMessage(content=RANCHER_AGENT_PROMPT + CHILD_TOOL_USE_INSTRUCTIONS),
@@ -154,7 +155,7 @@ def test_websocket_tool_call():
                     msg += websocket.receive_text()
                 messages.append(msg)
             
-        assert messages == expected_messages_send_to_websocket
+        assert [without_chat_events(m) for m in messages] == expected_messages_send_to_websocket
         assert len(fake_llm.all_calls) == 2, "Expected 2 LLM calls (initial + after tool)"
         assert fake_llm.all_calls[0] == [
             SystemMessage(content=RANCHER_AGENT_PROMPT + CHILD_TOOL_USE_INSTRUCTIONS),
@@ -219,7 +220,7 @@ def test_conversation_history():
                     msg += websocket.receive_text()
                 messages.append(msg)
             
-        assert messages == expected_messages_send_to_websocket
+        assert [without_chat_events(m) for m in messages] == expected_messages_send_to_websocket
         assert len(fake_llm.all_calls) == 5, "Expected 5 LLM calls (one per prompt)"
         
         # First call - just prompt 1
@@ -418,7 +419,7 @@ def test_websocket_resume_thread_per_user(monkeypatch):
             msg = ""
             while not msg.endswith("</message>"):
                 msg += websocket.receive_text()
-        assert msg == "<message>first answer</message>"
+        assert without_chat_events(msg) == "<message>first answer</message>"
 
         # A different user is closed during the handshake.
         current_user["id"] = "user-b"
@@ -441,7 +442,7 @@ def test_websocket_resume_thread_per_user(monkeypatch):
             msg = ""
             while not msg.endswith("</message>"):
                 msg += websocket.receive_text()
-        assert msg == "<message>second answer</message>"
+        assert without_chat_events(msg) == "<message>second answer</message>"
         assert asyncio.run(memory_manager.can_access_thread(thread_id, "user-a"))
     finally:
         LLMManager._instance = None

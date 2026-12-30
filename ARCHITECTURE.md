@@ -96,6 +96,22 @@ Subclass `AgentMiddleware` when your middleware needs custom state fields or mul
 
 ---
 
+## Chat Events
+
+A Chat Event tells the UI about one step of the work on a request. It is a `<processing-subagent-start>` and a `<processing-subagent-end>` with the same `id`; the end adds the duration and, when known, the tokens. Both are built in `app/services/agent/chat_events.py`.
+
+| `type` | Step | Sent from |
+|--------|------|-----------|
+| `agent` | An agent runs | `_run_child` (supervisor and planner), `_call_agent` in `app/routers/websocket.py` (an agent that answers without supervisor) |
+| `tool` | An MCP tool is called | `human_validation_middleware`, around the real call only |
+| `ui-tools` | The UI tools are chosen | `_dispatch_ui_tools_event` |
+
+- A run that pauses for a confirmation is over: the run after the user's answer is a new Event.
+- A step that is cancelled (a stop, a new request) sends no end, nor does an agent that fails when it answers without supervisor.
+- Events are only streamed, never stored, and never contain the arguments or the result of a tool.
+
+---
+
 ## Human Validation (Human-in-the-Loop)
 
 Human validation is the mechanism that pauses tool execution to ask the user for confirmation before performing a sensitive action (e.g. creating or modifying a Kubernetes resource).

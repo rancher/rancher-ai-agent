@@ -23,6 +23,7 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from langchain_core.callbacks.manager import dispatch_custom_event
 from dataclasses import dataclass
+from .chat_events import chat_event, run_tokens
 from .loader import AgentConfig
 from .system_prompts import SUPERVISOR_PROMPT
 from .middleware import (
@@ -305,7 +306,9 @@ def _create_agent_tool(child_agent: ChildAgent, call_counter: _AgentCallCounter)
 
             resume_value = langgraph.types.interrupt(interrupt_value)
             try:
-                result = await child_agent.agent.ainvoke(Command(resume=resume_value), config=child_config)
+                result, child_state = await _run_child(
+                    child_agent, Command(resume=resume_value), child_config, child_state, query
+                )
             except GraphBubbleUp:
                 # GraphBubbleUp is a LangGraph internal signal (e.g. a new interrupt) that
                 # must propagate up through the call stack to be handled by the supervisor
@@ -326,12 +329,9 @@ def _create_agent_tool(child_agent: ChildAgent, call_counter: _AgentCallCounter)
                     return INTERRUPT_CANCEL_MESSAGE, metadata
         else:
             child_config["tags"] = ["no-stream"]
-            
-            _dispatch_subagent_event("processing-subagent-start", agent_name, query)
             try:
-                result = await child_agent.agent.ainvoke(
-                    {"messages": [HumanMessage(content=query)]},
-                    config=child_config,
+                result, child_state = await _run_child(
+                    child_agent, {"messages": [HumanMessage(content=query)]}, child_config, child_state, query
                 )
             except GraphBubbleUp:
                 # Same as above: let LangGraph's internal signal propagate so the
@@ -339,9 +339,7 @@ def _create_agent_tool(child_agent: ChildAgent, call_counter: _AgentCallCounter)
                 raise
             except Exception as e:
                 logging.exception(f"Child agent '{agent_name}' failed: {e}")
-                _dispatch_subagent_event("processing-subagent-end", agent_name, query)
                 return _build_error_result(agent_name, e, interrupt_ui_tools)
-            _dispatch_subagent_event("processing-subagent-end", agent_name, query)
 
         metadata = _extract_tool_metadata(result)
         if not metadata.get("ui_tools") and interrupt_ui_tools:
@@ -350,7 +348,6 @@ def _create_agent_tool(child_agent: ChildAgent, call_counter: _AgentCallCounter)
         # The child is called via ainvoke() (not as a subgraph), so a GraphInterrupt
         # raised inside it is suppressed and ainvoke() returns normally.  Re-trigger any
         # new interrupt at the supervisor level so the client receives the prompt.
-        child_state = await child_agent.agent.aget_state(config=child_config)
         if child_state and child_state.interrupts:
             logging.debug(f"Child agent '{agent_name}' raised a new interrupt — re-triggering at supervisor level")
             langgraph.types.interrupt(child_state.interrupts[0].value)
@@ -374,12 +371,17 @@ def _create_agent_tool(child_agent: ChildAgent, call_counter: _AgentCallCounter)
         response_format="content_and_artifact",
     )
 
-def _dispatch_subagent_event(tag: str, name: str, query: str | None = None) -> None:
-    """Dispatch a subagent lifecycle event with a valid JSON payload."""
-    if query is not None:
-        payload: dict = {"name": name}
-        payload["query"] = query
-        dispatch_custom_event("subagent_call", f"<{tag}>{json.dumps(payload)}</{tag}>")
+async def _run_child(child_agent: ChildAgent, input_data, config: RunnableConfig, state, query: str) -> tuple:
+    """Run a child agent as one Chat Event and return its result and its new state.
+
+    ``state`` is the child's state before the run. A child that pauses on an interrupt returns normally.
+    """
+    with chat_event("agent", child_agent.config.name, query=query) as event:
+        result = await child_agent.agent.ainvoke(input_data, config=config)
+        new_state = await child_agent.agent.aget_state(config=config)
+        event.tokens = run_tokens(state, new_state)
+    return result, new_state
+
 
 def _build_agent_metadata(agent_name: str, selection_mode: str, extra_metadata: str = "") -> str:
     """Build a structured agent metadata string for custom events."""

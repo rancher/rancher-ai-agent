@@ -3,6 +3,8 @@
 from typing import Callable
 from unittest.mock import AsyncMock
 
+import json
+import re
 import time
 import multiprocessing
 import requests
@@ -26,6 +28,9 @@ CHILD_TOOL_USE_INSTRUCTIONS = _CHILD_TOOL_USE_INSTRUCTIONS + SEQUENTIAL_TOOL_CAL
 
 # Maximum time (seconds) to wait for each mock MCP server to start accepting connections.
 MOCK_MCP_STARTUP_TIMEOUT = 30
+
+
+_CHAT_EVENT = re.compile(r"<processing-subagent-(start|end)>(.*?)</processing-subagent-\1>")
 
 
 def add(a: int, b: int) -> str:
@@ -235,3 +240,12 @@ def collect_messages(websocket, num_prompts: int) -> list[str]:
         messages.append(msg)
 
     return messages
+
+
+def chat_events(text: str) -> list[tuple[str, dict]]:
+    """Return the Chat Events in the text as ``("start" | "end", payload)``."""
+    return [(kind, json.loads(payload)) for kind, payload in _CHAT_EVENT.findall(text)]
+
+
+def without_chat_events(text: str) -> str:
+    return _CHAT_EVENT.sub("", text)

@@ -329,6 +329,7 @@ async def test_middleware_dispatches_ui_tools_when_interrupt_raised(
 
 
 @pytest.mark.asyncio
+@patch("app.services.agent.chat_events.dispatch_custom_event", new=MagicMock())
 @patch("app.services.agent.middleware.human_validation._dispatch_ui_tools")
 @patch("app.services.agent.middleware.human_validation.langgraph.types.interrupt")
 @patch("app.services.agent.middleware.human_validation._should_interrupt", new_callable=AsyncMock)
@@ -341,7 +342,9 @@ async def test_middleware_does_not_dispatch_ui_tools_on_resume(
     mock_interrupt.return_value = "yes"
     handler = AsyncMock(return_value=ToolMessage(content="done", tool_call_id="call-1"))
 
-    middleware = human_validation_middleware({}, MagicMock(human_validation_tools=["applyResource"]))
+    agent_config = MagicMock(human_validation_tools=["applyResource"])
+    agent_config.name = "rancher"
+    middleware = human_validation_middleware({}, agent_config)
     result = await middleware.awrap_tool_call(_make_validation_request(), handler)
 
     mock_dispatch.assert_not_called()
@@ -380,6 +383,7 @@ async def test_middleware_no_changes_plan_skips_interrupt_and_tool(
 
 
 @pytest.mark.asyncio
+@patch("app.services.agent.chat_events.dispatch_custom_event", new=MagicMock())
 @patch("app.services.agent.middleware.human_validation.langgraph.types.interrupt")
 @patch("app.services.agent.middleware.human_validation.get_config")
 async def test_middleware_normal_plan_still_interrupts(mock_get_config, mock_interrupt):
@@ -389,8 +393,10 @@ async def test_middleware_normal_plan_still_interrupts(mock_get_config, mock_int
     mock_interrupt.return_value = "yes"
     handler = AsyncMock(return_value=ToolMessage(content="done", tool_call_id="call-1"))
 
+    agent_config = MagicMock(human_validation_tools=["applyResource"])
+    agent_config.name = "rancher"
     middleware = human_validation_middleware(
-        {"applyResourcePlan": plan_tool}, MagicMock(human_validation_tools=["applyResource"])
+        {"applyResourcePlan": plan_tool}, agent_config
     )
     result = await middleware.awrap_tool_call(_make_validation_request(), handler)
 

@@ -10,6 +10,7 @@ from tests.integration.common import (
     CHILD_TOOL_USE_INSTRUCTIONS,
     FakeMessagesListChatModelWithTools,
     add,
+    chat_events,
     collect_messages,
     multiply,
     setup_agent_environment,
@@ -62,6 +63,10 @@ def setup_mock_mcp_servers(module_monkeypatch):
         process.terminate()
 
 
+def _agent_events(message: str) -> list[tuple]:
+    return [(kind, event["name"], event["query"]) for kind, event in chat_events(message) if event["type"] == "agent"]
+
+
 def test_single_prompt():
     """Tests a single prompt-response interaction with supervisor architecture.
     
@@ -106,11 +111,8 @@ def test_single_prompt():
         assert full_message.startswith("<message>"), "Message should start with <message>"
         assert full_message.endswith("</message>"), "Message should end with </message>"
         
-        # The supervisor dispatches a subagent_call custom event
-        assert f'<processing-subagent-start>{{"name": "{MATH_AGENT_NAME}", "query": "{fake_prompt}"}}</processing-subagent-start>' in full_message, \
-            "Should contain supervisor's subagent call notification"
-        assert f'<processing-subagent-end>{{"name": "{MATH_AGENT_NAME}", "query": "{fake_prompt}"}}</processing-subagent-end>' in full_message, \
-            "Should contain supervisor's subagent call completion notification"
+        # The supervisor sends a Chat Event for the child agent run
+        assert _agent_events(full_message) == [("start", MATH_AGENT_NAME, fake_prompt), ("end", MATH_AGENT_NAME, fake_prompt)]
 
         # The supervisor's final response should be streamed
         assert "The math agent says the answer is ready." in full_message, \
@@ -200,13 +202,11 @@ def test_multiple_prompts():
                 messages.extend(msgs)
             
         # Verify first message
-        assert f'<processing-subagent-start>{{"name": "{MATH_AGENT_NAME}", "query": "{fake_prompt_1}"}}</processing-subagent-start>' in messages[0]
-        assert f'<processing-subagent-end>{{"name": "{MATH_AGENT_NAME}", "query": "{fake_prompt_1}"}}</processing-subagent-end>' in messages[0]
+        assert _agent_events(messages[0]) == [("start", MATH_AGENT_NAME, fake_prompt_1), ("end", MATH_AGENT_NAME, fake_prompt_1)]
         assert fake_supervisor_response_1 in messages[0]
         
         # Verify second message
-        assert f'<processing-subagent-start>{{"name": "{CALCULATOR_AGENT_NAME}", "query": "{fake_prompt_2}"}}</processing-subagent-start>' in messages[1]
-        assert f'<processing-subagent-end>{{"name": "{CALCULATOR_AGENT_NAME}", "query": "{fake_prompt_2}"}}</processing-subagent-end>' in messages[1]
+        assert _agent_events(messages[1]) == [("start", CALCULATOR_AGENT_NAME, fake_prompt_2), ("end", CALCULATOR_AGENT_NAME, fake_prompt_2)]
         assert fake_supervisor_response_2 in messages[1]
         
         # 6 LLM calls: 2 supervisor + 1 child per prompt = 3 * 2 = 6
@@ -306,8 +306,7 @@ def test_delegate_to_child_agent_with_tool():
         full_message = messages[0]
         
         # Verify supervisor's subagent call notification
-        assert f'<processing-subagent-start>{{"name": "{MATH_AGENT_NAME}", "query": "{fake_prompt}"}}</processing-subagent-start>' in full_message
-        assert f'<processing-subagent-end>{{"name": "{MATH_AGENT_NAME}", "query": "{fake_prompt}"}}</processing-subagent-end>' in full_message
+        assert _agent_events(full_message) == [("start", MATH_AGENT_NAME, fake_prompt), ("end", MATH_AGENT_NAME, fake_prompt)]
 
         # Verify supervisor's final response
         assert "The math agent calculated that 4 + 5 = 9." in full_message

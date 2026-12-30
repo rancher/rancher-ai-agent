@@ -12,6 +12,7 @@ from langgraph.config import get_config
 from langgraph.runtime import Runtime
 
 from ...ui_tools.selector import create_ui_tools_selector
+from ..chat_events import chat_event
 from .token_usage import merge_usage, usage_update_from_response
 
 
@@ -97,21 +98,24 @@ async def _dispatch_ui_tools_event(
         if not selector:
             return [], None
 
-        await adispatch_custom_event("notify_processing", "<processing-ui-tools/>")
+        with chat_event("ui-tools", "") as event:
+            await adispatch_custom_event("notify_processing", "<processing-ui-tools/>")
 
-        context = _collect_context_until_human(state)
+            context = _collect_context_until_human(state)
 
-        mcp_response = _collect_all_mcp_responses(state)
-        mcp_data = _find_last_mcp_data(state)
+            mcp_response = _collect_all_mcp_responses(state)
+            mcp_data = _find_last_mcp_data(state)
 
-        ui_tools_list = await selector.select_tools(
-            context=context,
-            mcp_response=mcp_response,
-            mcp_data=mcp_data,
-        )
+            ui_tools_list = await selector.select_tools(
+                context=context,
+                mcp_response=mcp_response,
+                mcp_data=mcp_data,
+            )
 
-        _dispatch_ui_tools(ui_tools_list)
-        return ui_tools_list, usage_update_from_response(selector.last_response, "ui-tools")
+            _dispatch_ui_tools(ui_tools_list)
+            usage = usage_update_from_response(selector.last_response, "ui-tools")
+            event.tokens = sum(entry["total_tokens"] for entry in (usage or {}).values())
+        return ui_tools_list, usage
     except Exception as e:
         logging.error(f"Error dispatching UI tools event: {e}", exc_info=True)
         return [], None

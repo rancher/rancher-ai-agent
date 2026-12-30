@@ -8,6 +8,7 @@ from typing import Any
 
 from ..dependencies import get_llm
 from ..services.agent._constants import NoAgentAvailableError, NeedsOauth2
+from ..services.agent.chat_events import ChatEvent, run_tokens
 from ..services.agent.factory import build_agent, close_mcp_sessions, reload_agent_tools
 from ..services.agent.loader import load_agent_configs
 from ..services.agent.supervisor import SupervisorGraph
@@ -168,7 +169,8 @@ async def _serve_websocket(websocket: WebSocket, thread_id: str, user_id: str, l
                         input_data=input_data,
                         config=target_config,
                         websocket=websocket,
-                        open_message=open_message)
+                        open_message=open_message,
+                        direct_agent_name=_direct_agent_name(agent, target_agent, single_agent_name))
                     break
                 except NeedsOauth2 as e:
                     try:
@@ -423,6 +425,7 @@ async def _call_agent(
     config: dict,
     websocket: WebSocket,
     open_message: bool = True,
+    direct_agent_name: str = "",
 ) -> str | None:
     """
     Streams the agent's response to a WebSocket connection, handling interruptions.
@@ -444,6 +447,9 @@ async def _call_agent(
         websocket: The WebSocket connection.
         open_message: Whether to open a new ``<message>``. False when resuming a run
             after OAuth2, since the run's current message is still open.
+        direct_agent_name: Name of the agent when it answers without supervisor: its run is
+            then sent as a Chat Event. Empty for the supervisor and the planner, which send
+            one for each child agent they run.
 
     Returns:
         The raw message that preempted the run so the caller can process it next,
@@ -452,6 +458,12 @@ async def _call_agent(
 
     if open_message:
         await websocket.send_text("<message>")
+
+    event = None
+    if direct_agent_name:
+        state = await agent.aget_state(config=config)
+        event = ChatEvent("agent", direct_agent_name)
+        await websocket.send_text(event.start())
 
     partial_text: list[str] = []
     stream_task = asyncio.create_task(
@@ -471,6 +483,9 @@ async def _call_agent(
             # Re-raise any exception from the stream (e.g. NeedsOauth2) so the
             # endpoint's error/OAuth handling still fires.
             stream_task.result()
+            if event:
+                event.tokens = run_tokens(state, await agent.aget_state(config=config))
+                await websocket.send_text(event.end())
             return None
 
         # receiver_task completed: retrieve the message (may raise
@@ -831,6 +846,13 @@ async def _resolve_target_agent(
 
 
     return child_agent.agent, config
+
+
+def _direct_agent_name(agent, target_agent, single_agent_name: str) -> str:
+    """Return the name of the agent that answers without supervisor, "" when the supervisor answers."""
+    if not isinstance(agent, SupervisorGraph):
+        return single_agent_name
+    return next((name for name, child in agent.child_agents.items() if child.agent is target_agent), "")
 
 
 async def _build_input_data(agent: CompiledStateGraph, config: dict, ws_request: WebSocketRequest) -> dict | Command:

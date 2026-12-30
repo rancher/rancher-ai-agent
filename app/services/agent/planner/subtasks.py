@@ -18,7 +18,7 @@ import langgraph.types
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 
-from ..supervisor import ChildAgent, _AgentCallCounter, _build_agent_metadata, _extract_last_message
+from ..supervisor import ChildAgent, _AgentCallCounter, _build_agent_metadata, _extract_last_message, _run_child
 from .._constants import INTERRUPT_CANCEL_MESSAGE, NeedsOauth2
 from ..middleware import record_usage
 from .prompts import (
@@ -93,7 +93,9 @@ async def _run_pending_subtask(
             # level to collect the user's decision, then resume the child.
             resume_value = langgraph.types.interrupt(child_state.interrupts[0].value)
             try:
-                result = await child.agent.ainvoke(Command(resume=resume_value), config=child_config)
+                result, child_state = await _run_child(
+                    child, Command(resume=resume_value), child_config, child_state, task
+                )
             except GraphBubbleUp:
                 # LangGraph internal signal (e.g. a new interrupt) must propagate so
                 # the planner runtime can handle it.
@@ -120,9 +122,8 @@ async def _run_pending_subtask(
                         _format_plan_event(subtasks, approval=False),
                     )
             try:
-                result = await child.agent.ainvoke(
-                    {"messages": [HumanMessage(content=message)]},
-                    config=child_config,
+                result, child_state = await _run_child(
+                    child, {"messages": [HumanMessage(content=message)]}, child_config, child_state, task
                 )
             except GraphBubbleUp:
                 raise
@@ -139,7 +140,6 @@ async def _run_pending_subtask(
         # interrupt from the resume branch above with a fresh resume index. Calling
         # interrupt() a second time here would be matched to a stale resume value on
         # replay, so a third interrupt would silently be skipped.
-        child_state = await child.agent.aget_state(config=child_config)
         if child_state and child_state.interrupts:
             return {"subtasks": subtasks, "results": results}
 

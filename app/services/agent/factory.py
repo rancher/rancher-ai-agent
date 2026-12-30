@@ -90,9 +90,14 @@ async def build_agent(llm: BaseLanguageModel, websocket: WebSocket) -> tuple[Com
 
     if len(agent_configs) == 1:
         agent_cfg = agent_configs[0]
-        tools = await _load_mcp_tools(agent_cfg, websocket)
-        graph = create_child_agent(llm, tools, checkpointer, agent_cfg)
-        return graph, [{"name": agent_cfg.name, "status": "active"}]
+        metadata = {"name": agent_cfg.name, "status": "active"}
+        try:
+            tools = await _load_mcp_tools(agent_cfg, websocket)
+        except NeedsOauth2 as e:
+            logging.debug(f"OAuth2 authentication required for agent '{agent_cfg.name}': {e}")
+            tools = []
+            metadata["description"] = "needs_oauth2"
+        return create_child_agent(llm, tools, checkpointer, agent_cfg), [metadata]
 
     # Multi-agent setup
     logging.info(f"Multi-agent setup detected, creating supervisor with {len(agent_configs)} agents.")

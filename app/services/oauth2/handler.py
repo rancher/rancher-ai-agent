@@ -2,7 +2,7 @@ import json
 import logging
 import os
 
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 
 from ..agent._constants import NoAgentAvailableError
 from .models import OAuth2Canceled
@@ -18,7 +18,10 @@ async def handle_oauth_authentication(agent_name: str, websocket: WebSocket) -> 
     Attempts silent token refresh first; if that fails, initiates the full
     OAuth flow and waits for the client to complete the callback.
 
-    Re-raises OAuthSecretError so the caller can handle the error response.
+    The caller must have a ``<message>`` open. It is closed while waiting for the user and
+    a new one is opened by any answer but a cancel, so a ``<message>`` is open when this
+    returns or raises, except for OAuth2Canceled (closed) and WebSocketDisconnect.
+    A silent refresh keeps the current one.
 
     Args:
         agent_name: The name of the agent requiring OAuth2 authentication.
@@ -26,13 +29,14 @@ async def handle_oauth_authentication(agent_name: str, websocket: WebSocket) -> 
     """
     token_refreshed = await _initiate_oauth_flow(agent_name, websocket)
     if not token_refreshed:
+        await websocket.send_text("</message>")
         response = await websocket.receive_text()
         if response == "authentication_canceled":
-            raise OAuth2Canceled(f"OAuth2 authentication cancelled by user")
-        elif response != "authentication_confirmed":
-            raise Exception(f"OAuth2 authentication failed")
-        
-        
+            raise OAuth2Canceled("OAuth2 authentication cancelled by user")
+        await websocket.send_text("<message>")
+        if response != "authentication_confirmed":
+            raise Exception("OAuth2 authentication failed")
+
         await _inject_oauth_cookie(agent_name, websocket)
 
 
@@ -73,6 +77,8 @@ async def _try_refresh_oauth_token(agent_name: str, websocket: WebSocket) -> boo
         logging.debug(f"Successfully refreshed OAuth token for agent '{agent_name}'")
         return True
 
+    except WebSocketDisconnect:
+        raise
     except Exception as e:
         logging.debug(f"Token refresh failed for agent '{agent_name}': {e}")
         return False

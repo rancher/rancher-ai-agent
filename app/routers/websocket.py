@@ -90,6 +90,8 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str = None, llm: B
 
     try:
         await _serve_websocket(websocket, thread_id, user_id, llm)
+    except WebSocketDisconnect:
+        logging.debug("Client disconnected.")
     finally:
         # MCP sessions are held open for the whole chat so tool calls reuse them.
         await close_mcp_sessions(websocket)
@@ -114,9 +116,7 @@ async def _serve_websocket(websocket: WebSocket, thread_id: str, user_id: str, l
     if not isinstance(agent, SupervisorGraph) and len(active_agents) == 1:
         single_agent_name = active_agents[0].get("name", "")
         if active_agents[0].get("description") == "needs_oauth2":
-            await websocket.send_text("<message>")
             agent = await _handle_single_agent_oauth(llm, single_agent_name, agent, websocket)
-            await websocket.send_text("</message>")
 
     base_config = {
         "configurable": {
@@ -151,6 +151,7 @@ async def _serve_websocket(websocket: WebSocket, thread_id: str, user_id: str, l
             if not ws_request.agent and single_agent_name:
                 ws_request.agent = single_agent_name
             config = _build_config(base_config, request_id, ws_request)
+            await websocket.send_text("<message>")
             target_agent, target_config = await _resolve_target_agent(agent, config, ws_request, websocket, llm)
             if not target_agent:
                 continue
@@ -158,32 +159,32 @@ async def _serve_websocket(websocket: WebSocket, thread_id: str, user_id: str, l
 
             # A run can need OAuth2 several times (e.g. a plan whose subtasks use
             # different agents), so authenticate and resume until it completes.
-            # The <message> opened by the first call (or reopened by the planner between
-            # subtasks) is still open when the run resumes, so only the first call opens one.
-            open_message = True
             while True:
                 try:
                     next_request = await _call_agent(
                         agent=target_agent,
                         input_data=input_data,
                         config=target_config,
-                        websocket=websocket,
-                        open_message=open_message)
+                        websocket=websocket)
                     break
                 except NeedsOauth2 as e:
                     try:
                         await handle_oauth_authentication(e.agent_cfg.name, websocket)
-                    except OAuth2Canceled as oauth_err:
-                        logging.debug(f"OAuth2 authentication cancelled: {oauth_err}")
+                    except (OAuth2Canceled, WebSocketDisconnect):
+                        # Also after a disconnect: the user can ask again in the same chat.
                         await _patch_tool_result(target_agent, target_config, "OAuth2 authentication was cancelled by the user.")
-                        break
+                        raise
                     except Exception as oauth_err:
                         logging.error(f"OAuth2 authentication failed")
                         await websocket.send_text(f'<auth-error>{json.dumps({"message": str(oauth_err)})}</auth-error>')
                         await _patch_tool_result(target_agent, target_config, f"OAuth2 authentication failed: {oauth_err}")
                         break
 
-                    child_graph = await reload_agent_tools(llm, e.agent_cfg, websocket)
+                    try:
+                        child_graph = await reload_agent_tools(llm, e.agent_cfg, websocket)
+                    except Exception as reload_err:
+                        await _patch_tool_result(target_agent, target_config, f"Failed to load the tools: {reload_err}")
+                        raise
                     if isinstance(agent, SupervisorGraph):
                         child_agent_obj = agent.child_agents.get(e.agent_cfg.name)
                         if child_agent_obj:
@@ -197,7 +198,11 @@ async def _serve_websocket(websocket: WebSocket, thread_id: str, user_id: str, l
                     # triggered OAuth). Passing None lets LangGraph retry from the
                     # saved state rather than starting a new turn.
                     input_data = None
-                    open_message = False
+
+        except OAuth2Canceled as e:
+            # The message was closed before waiting for the answer.
+            logging.debug(f"OAuth2 authentication cancelled: {e}")
+            message_opened = False
 
         except WebSocketDisconnect:
             logging.debug(f"Client disconnected.")
@@ -223,21 +228,26 @@ async def _handle_single_agent_oauth(
     """
     Handles OAuth2 authentication and tool reload for a single agent that requires it.
 
-    Loads the agent config, authenticates, and rebuilds the agent graph with fresh tools.
+    Loads the agent config, authenticates, and rebuilds the agent graph with fresh tools,
+    inside its own ``<message>`` block.
     Returns the original agent unchanged if authentication fails.
     """
     agent_configs = load_agent_configs()
     agent_cfg = next((cfg for cfg in agent_configs if cfg.name == agent_name), None)
+    await websocket.send_text("<message>")
     try:
         await handle_oauth_authentication(agent_name, websocket)
-        return await reload_agent_tools(llm, agent_cfg, websocket)
+        agent = await reload_agent_tools(llm, agent_cfg, websocket)
     except OAuth2Canceled as e:
         logging.debug(f"OAuth2 authentication cancelled: {e}")
         return agent
+    except WebSocketDisconnect:
+        raise
     except Exception as e:
         logging.error(f"OAuth2 authentication failed")
         await websocket.send_text(f'<auth-error>{json.dumps({"message": str(e)})}</auth-error>')
-        return agent
+    await websocket.send_text("</message>")
+    return agent
 
 
 async def _patch_tool_result(agent: CompiledStateGraph, config: dict, error_message: str) -> None:
@@ -422,7 +432,6 @@ async def _call_agent(
     input_data: Any,
     config: dict,
     websocket: WebSocket,
-    open_message: bool = True,
 ) -> str | None:
     """
     Streams the agent's response to a WebSocket connection, handling interruptions.
@@ -442,16 +451,11 @@ async def _call_agent(
         input_data: The input data for the agent's run.
         config: The run configuration.
         websocket: The WebSocket connection.
-        open_message: Whether to open a new ``<message>``. False when resuming a run
-            after OAuth2, since the run's current message is still open.
 
     Returns:
         The raw message that preempted the run so the caller can process it next,
         or None if the run completed or was stopped.
     """
-
-    if open_message:
-        await websocket.send_text("<message>")
 
     partial_text: list[str] = []
     stream_task = asyncio.create_task(
@@ -797,7 +801,8 @@ async def _resolve_target_agent(
         ws_request: The parsed WebSocket request.
 
     Returns:
-        A tuple of (target agent graph, config for that agent).
+        A tuple of (target agent graph, config for that agent). The graph is None if the
+        OAuth2 authentication failed; a cancelled one raises OAuth2Canceled.
     """
     requested_agent = ws_request.agent
     if isinstance(agent, SupervisorGraph):
@@ -813,19 +818,16 @@ async def _resolve_target_agent(
 
     child_agent = agent.child_agents[requested_agent]
     if child_agent and child_agent.needs_oauth2:
-        await websocket.send_text("<message>")
         try:
             await handle_oauth_authentication(child_agent.config.name, websocket)
-        except OAuth2Canceled as e:
-            logging.debug(f"OAuth2 authentication cancelled: {e}")
-            return None, config
+        except (OAuth2Canceled, WebSocketDisconnect):
+            raise
         except Exception as e:
             logging.error(f"OAuth2 authentication failed")
             await websocket.send_text(f'<auth-error>{json.dumps({"message": str(e)})}</auth-error>')
 
             return None, config
-        
-        await websocket.send_text("</message>")
+
         child_agent.agent = await reload_agent_tools(llm, child_agent.config, websocket)
         child_agent.needs_oauth2 = False
 

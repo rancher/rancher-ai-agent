@@ -3,7 +3,8 @@
 import os
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from fastapi import WebSocketDisconnect
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from app.services.agent._constants import NoAgentAvailableError
 from app.services.oauth2.models import OAuth2Canceled
@@ -85,6 +86,16 @@ class TestTryRefreshOauthToken:
 
         assert result is False
         mock_inject.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_propagates_disconnect(self):
+        """A disconnect is not a failed refresh: no sign-in request may follow it."""
+        ws = _make_websocket(cookies={"mcp_oauth_rt_test-agent": "refresh"})
+        ws.receive_text.side_effect = WebSocketDisconnect()
+
+        with pytest.raises(WebSocketDisconnect):
+            await _try_refresh_oauth_token("test-agent", ws)
+
 
 class TestInitiateOauthFlow:
     def setup_method(self):
@@ -266,9 +277,11 @@ class TestHandleOauthAuthentication:
 
         mock_flow.assert_awaited_once_with(cfg.name, ws)
         ws.receive_text.assert_not_called()
+        ws.send_text.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_waits_and_injects_when_not_refreshed(self):
+        """The message is closed before the wait and a new one opened before the token is read."""
         ws = _make_websocket()
         ws.receive_text.return_value = "authentication_confirmed"
         cfg = _make_agent_cfg()
@@ -277,10 +290,15 @@ class TestHandleOauthAuthentication:
             patch("app.services.oauth2.handler._initiate_oauth_flow", new_callable=AsyncMock, return_value=False),
             patch("app.services.oauth2.handler._inject_oauth_cookie", new_callable=AsyncMock) as mock_inject,
         ):
+            ws.attach_mock(mock_inject, "inject")
             await handle_oauth_authentication(cfg.name, ws)
 
-        ws.receive_text.assert_awaited_once()
-        mock_inject.assert_awaited_once_with(cfg.name, ws)
+        assert ws.mock_calls == [
+            call.send_text("</message>"),
+            call.receive_text(),
+            call.send_text("<message>"),
+            call.inject(cfg.name, ws),
+        ]
 
     @pytest.mark.asyncio
     async def test_raises_when_authentication_not_confirmed(self):
@@ -295,7 +313,7 @@ class TestHandleOauthAuthentication:
             with pytest.raises(Exception, match="OAuth2 authentication failed"):
                 await handle_oauth_authentication(cfg.name, ws)
 
-        ws.receive_text.assert_awaited_once()
+        assert ws.mock_calls == [call.send_text("</message>"), call.receive_text(), call.send_text("<message>")]
         mock_inject.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -311,5 +329,5 @@ class TestHandleOauthAuthentication:
             with pytest.raises(OAuth2Canceled):
                 await handle_oauth_authentication(cfg.name, ws)
 
-        ws.receive_text.assert_awaited_once()
+        assert ws.mock_calls == [call.send_text("</message>"), call.receive_text()]
         mock_inject.assert_not_awaited()

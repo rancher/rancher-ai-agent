@@ -31,6 +31,14 @@ _CHILD_THREAD_SEPARATORS = ("::child::", "::planner::")
 _USAGE_THREAD_SEPARATOR = "::usage::"
 # Agent credited with the usage of the chat's own thread (supervisor or planner).
 ORCHESTRATOR_AGENT = "supervisor"
+# A thinking phase of the model (up to the end of the text when it is not closed), or a stray closing tag.
+_THINKING = re.compile(r"<think>.*?(?:</think>|\Z)|</think>", re.DOTALL)
+
+
+def _without_thinking(text: str) -> str:
+    """Remove the model's thoughts from an answer. A text without them is returned unchanged."""
+    answer, removed = _THINKING.subn("", text)
+    return answer.strip() if removed else text
 
 
 def _empty_usage() -> dict:
@@ -500,13 +508,14 @@ class MemoryManager:
                 str(message.text) or message.additional_kwargs.get("mcp_response") or message.additional_kwargs.get("stopped")
             ):
                 request_metadata = message.additional_kwargs.get("request_metadata", {})
-                text = str(message.text)
+                text = _without_thinking(str(message.text))
                 mcp_response = message.additional_kwargs.get("mcp_response") or ""
 
                 # A stopped message is emitted as two rows (partial text, then an empty marker with
-                # "stopped") so the UI gets the same two messages as the live stream. Written by
+                # "stopped") so the UI gets the same two messages as the live stream. When only
+                # thoughts were streamed there is just the marker. Written by
                 # _record_stopped_in_history in routers/websocket.py. Keep both in sync.
-                if text or mcp_response:
+                if text or mcp_response or message.additional_kwargs.get("ui_tools"):
                     rows.append({
                         "chatId": chat_id,
                         "role": "agent",

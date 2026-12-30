@@ -1,6 +1,7 @@
 import json
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 import langgraph.types
@@ -14,6 +15,7 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
 from .._constants import INTERRUPT_CANCEL_MESSAGE
+from ..chat_events import chat_event
 from ..loader import AgentConfig
 from .ui_tools import _dispatch_ui_tools
 
@@ -129,7 +131,9 @@ def human_validation_middleware(
 
         try:
             logging.debug("calling tool")
-            result = await handler(request)
+            # A tool name invented by the LLM has no tool: nothing is called.
+            with chat_event("tool", agent_config.name, tool=tool_call["name"]) if request.tool else nullcontext():
+                result = await handler(request)
             logging.debug("tool call finished")
 
             if isinstance(result, ToolMessage):

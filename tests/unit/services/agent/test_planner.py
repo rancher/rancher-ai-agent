@@ -65,6 +65,13 @@ FAILURE_ACTIONS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def mock_chat_events():
+    """Chat Events need a running graph, which the tests of single functions do not have."""
+    with patch("app.services.agent.chat_events.dispatch_custom_event"):
+        yield
+
+
 def _mock_llm(response=None, structured_response=None) -> MagicMock:
     llm = MagicMock()
     llm.ainvoke = AsyncMock(return_value=response)
@@ -86,8 +93,8 @@ def _mock_child(name: str, result=None, interrupts_after=()) -> ChildAgent:
     agent.ainvoke = AsyncMock(return_value=result)
     agent.aget_state = AsyncMock(
         side_effect=[
-            SimpleNamespace(interrupts=[]),
-            SimpleNamespace(interrupts=list(interrupts_after)),
+            SimpleNamespace(interrupts=[], values={}),
+            SimpleNamespace(interrupts=list(interrupts_after), values={}),
         ]
     )
     return ChildAgent(config=config, agent=agent)
@@ -785,8 +792,8 @@ class TestRunPendingSubtask:
     async def test_resumes_paused_child_with_user_response(self, dispatch):
         child = _mock_child("rancher", {"messages": [AIMessage(content="done")]})
         child.agent.aget_state.side_effect = [
-            SimpleNamespace(interrupts=[SimpleNamespace(value="confirm?")]),
-            SimpleNamespace(interrupts=[]),
+            SimpleNamespace(interrupts=[SimpleNamespace(value="confirm?")], values={}),
+            SimpleNamespace(interrupts=[], values={}),
         ]
         subtasks = self._plan("rancher", "rancher")
         subtasks[0]["status"] = "in_progress"
@@ -806,7 +813,10 @@ class TestRunPendingSubtask:
     async def test_declined_confirmation_cancels_plan(self, dispatch):
         cancelled = {"messages": [ToolMessage(content=INTERRUPT_CANCEL_MESSAGE, tool_call_id="c")]}
         child = _mock_child("rancher", cancelled)
-        child.agent.aget_state.side_effect = [SimpleNamespace(interrupts=[SimpleNamespace(value="confirm?")])]
+        child.agent.aget_state.side_effect = [
+            SimpleNamespace(interrupts=[SimpleNamespace(value="confirm?")], values={}),
+            SimpleNamespace(interrupts=[], values={}),
+        ]
         subtasks = self._plan("rancher", "rancher")
         subtasks[0]["status"] = "in_progress"
 
@@ -833,7 +843,10 @@ class TestRunPendingSubtask:
             additional_kwargs={"interrupt_message": "<confirmation-response>{}</confirmation-response>", "confirmation": False},
         )
         child = _mock_child("rancher", {"messages": [cancel_message]})
-        child.agent.aget_state.side_effect = [SimpleNamespace(interrupts=[SimpleNamespace(value="confirm?")])]
+        child.agent.aget_state.side_effect = [
+            SimpleNamespace(interrupts=[SimpleNamespace(value="confirm?")], values={}),
+            SimpleNamespace(interrupts=[], values={}),
+        ]
         subtasks = self._plan("rancher")
         subtasks[0]["status"] = "in_progress"
 
@@ -853,7 +866,10 @@ class TestRunPendingSubtask:
     async def test_child_error_during_resume_fails_plan(self, dispatch):
         child = _mock_child("rancher")
         child.agent.ainvoke.side_effect = RuntimeError("resume failed")
-        child.agent.aget_state.side_effect = [SimpleNamespace(interrupts=[SimpleNamespace(value="confirm?")])]
+        child.agent.aget_state.side_effect = [
+            SimpleNamespace(interrupts=[SimpleNamespace(value="confirm?")], values={}),
+            SimpleNamespace(interrupts=[], values={}),
+        ]
         subtasks = self._plan("rancher", "rancher")
         subtasks[0]["status"] = "in_progress"
 
@@ -982,7 +998,7 @@ class TestAwaitingUserInput:
         agent.ainvoke = AsyncMock(
             side_effect=[{"messages": [AIMessage(content=reply)]} for reply in child_replies]
         )
-        agent.aget_state = AsyncMock(return_value=SimpleNamespace(interrupts=[]))
+        agent.aget_state = AsyncMock(return_value=SimpleNamespace(interrupts=[], values={}))
         graph = create_planner_agent(llm, [ChildAgent(config=config, agent=agent)], InMemorySaver())
         return graph, llm, agent
 

@@ -14,6 +14,7 @@ from tests.integration.common import (
     CHILD_TOOL_USE_INSTRUCTIONS,
     FakeMessagesListChatModelWithTools,
     add,
+    chat_events,
     collect_messages,
     multiply,
     setup_agent_environment,
@@ -428,6 +429,12 @@ def test_plan_resumes_after_oauth2_authentication(monkeypatch):
     )
 
     assert _authenticated_agents(authentication_requests) == [CALCULATOR_AGENT_NAME]
+    # The Chat Event of the agent starts after the sign-in.
+    assert chat_events(authentication_requests[0]) == []
+    assert [(kind, event["name"]) for kind, event in chat_events(final_message)] == [
+        ("start", MATH_AGENT_NAME), ("end", MATH_AGENT_NAME),
+        ("start", CALCULATOR_AGENT_NAME), ("end", CALCULATOR_AGENT_NAME),
+    ]
     assert "<error>" not in final_message
     assert "The final result is 20." in final_message
     assert len(fake_llm.all_calls) == 6, \

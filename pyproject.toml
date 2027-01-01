@@ -18,7 +18,7 @@ dependencies = [
     "langgraph-checkpoint-postgres==3.2.1",
     "mcp==2.4.1",
     "httpx2==2.18.2",
-    "numpy==2.5.5",
+    "numpy==2.6.0",
     "fastmcp==4.2.12",
     "kubernetes==37.0.3",
     "langchain-aws==1.10.4",
